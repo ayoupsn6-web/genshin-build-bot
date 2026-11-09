@@ -48,6 +48,9 @@ STORE_TTL = 3600  # تحديث بيانات الأسماء كل ساعة
 EXTRA_NAMES = {}
 # أسماء يدوية لأسلحة جديدة: رقم السلاح -> الاسم
 EXTRA_WEAPONS = {}
+# أيقونات يدوية لشخصيات جديدة: رقم الشخصية -> اسم الأيقونة
+# مثال: "10000xxx": "UI_AvatarIcon_Varesa"
+EXTRA_ICONS = {}
 _last_force = [0.0]
 
 UID_RE = re.compile(r"^\d{9,10}$")
@@ -203,6 +206,11 @@ async def load_store(force=False):
                 and icon.startswith("UI_AvatarIcon_")
             ):
                 chars[str(aid)]["SideIconName"] = (
+                    "UI_AvatarIcon_Side_" + icon[len("UI_AvatarIcon_"):]
+                )
+        for aid, icon in EXTRA_ICONS.items():
+            if icon.startswith("UI_AvatarIcon_"):
+                chars.setdefault(str(aid), {})["SideIconName"] = (
                     "UI_AvatarIcon_Side_" + icon[len("UI_AvatarIcon_"):]
                 )
         _store.update(
@@ -1030,6 +1038,41 @@ async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_debug(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = await asyncio.to_thread(get_uid, upd.effective_user.id)
+    if not uid:
+        await upd.message.reply_text("اربط الـ UID أول.")
+        return
+    try:
+        await load_store(force=True)
+        await load_store()
+        data = await fetch_player(uid)
+    except Exception as e:
+        await upd.message.reply_text(f"فشل الجلب: {e!r}")
+        return
+    age = int(time.time() - _store["ts"])
+    lines = [
+        f"store: chars={len(_store['chars'] or {})} names={len(_store['names'])} "
+        f"weapons={len(_store['weapons'])} age={age}s"
+    ]
+    p = data.get("playerInfo") or {}
+    detailed = {str(a.get("avatarId")) for a in data.get("avatarInfoList") or []}
+    for a in p.get("showAvatarInfoList") or []:
+        aid = str(a.get("avatarId"))
+        info = (_store["chars"] or {}).get(aid)
+        side = (info or {}).get("SideIconName")
+        lines.append(
+            f"{aid} | {char_name(aid)} | "
+            f"enka={'Y' if info else 'N'} yatta={'Y' if aid in _store['names'] else 'N'} "
+            f"icon={side or 'MISSING'} details={'Y' if aid in detailed else 'N'}"
+        )
+    for a in data.get("avatarInfoList") or []:
+        w, _ = split_equipment(a)
+        if w:
+            lines.append(f"weapon {w.get('itemId')} | {weapon_name(w)}")
+    await upd.message.reply_text("\n".join(lines)[:4000])
+
+
 async def send_account(message, uid):
     await load_store()
     data = await fetch_player(uid)
@@ -1277,6 +1320,7 @@ def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myaccount", handle_account))
+    app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
