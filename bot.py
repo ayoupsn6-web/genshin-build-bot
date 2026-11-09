@@ -499,106 +499,27 @@ def _glass(canvas, outlines, box, radius=20):
     )
 
 
-# ---------- تصميم البطاقة الجديد ----------
-
-_HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
-_FONT_DIR = os.path.join(_HERE, "fonts")
-_SCENE_PATH = os.path.join(_HERE, "assets", "scene.jpg")
-_WEIGHT_FILES = {
-    "medium": "Inter-Medium.otf",
-    "semi": "Inter-SemiBold.otf",
-    "bold": "Inter-Bold.otf",
-    "xbold": "Inter-ExtraBold.otf",
-    "dbold": "InterDisplay-Bold.otf",
-    "dxbold": "InterDisplay-ExtraBold.otf",
-}
-_FONT_CACHE = {}
-
-
-def _font(size, weight="bold"):
-    from PIL import ImageFont
-
-    key = (size, weight)
-    if key in _FONT_CACHE:
-        return _FONT_CACHE[key]
-    f = None
-    paths = [os.path.join(_FONT_DIR, _WEIGHT_FILES.get(weight, "Inter-Bold.otf"))] + FONT_FILES
-    for path in paths:
-        try:
-            f = ImageFont.truetype(path, size)
-            break
-        except Exception:
-            continue
-    if f is None:
-        try:
-            f = ImageFont.load_default(size=size)
-        except TypeError:
-            f = ImageFont.load_default()
-    _FONT_CACHE[key] = f
-    return f
-
-
-def _scene_strip(scale=2.0):
-    """شريط الجسر + البنت + الغيوم (من assets/scene.jpg) مع تلاشي الأطراف"""
-    from PIL import Image, ImageChops, ImageDraw
-
-    try:
-        src = Image.open(_SCENE_PATH).convert("RGB")
-    except Exception:
-        return None
-    crop = src.crop((0, 395, 640, 640))
-    sw, sh = int(crop.width * scale), int(crop.height * scale)
-    crop = crop.resize((sw, sh), Image.LANCZOS).convert("RGBA")
-    hm = Image.new("L", (sw, sh), 255)
-    hd = ImageDraw.Draw(hm)
-    fl, fr = 200, 260
-    for x in range(fl):
-        hd.line([(x, 0), (x, sh)], fill=int(255 * x / fl))
-    for x in range(fr):
-        hd.line([(sw - 1 - x, 0), (sw - 1 - x, sh)], fill=int(255 * x / fr))
-    vm = Image.new("L", (sw, sh), 255)
-    vd = ImageDraw.Draw(vm)
-    ft, fb = 40, 80
-    for y in range(ft):
-        vd.line([(0, y), (sw, y)], fill=int(255 * y / ft))
-    for y in range(fb):
-        vd.line([(0, sh - 1 - y), (sw, sh - 1 - y)], fill=int(255 * y / fb))
-    crop.putalpha(ImageChops.multiply(hm, vm))
-    return crop
-
-
-def _glass2(canvas, outlines, box, radius=20):
-    """لوحة زجاجية أخف: تطمس وتغمّق شوي، فتبان البنت والأعمدة من ورا"""
-    from PIL import Image, ImageDraw, ImageFilter
-
-    x0, y0, x1, y1 = box
-    region = canvas.crop(box).filter(ImageFilter.GaussianBlur(2))
-    region = Image.alpha_composite(region, Image.new("RGBA", region.size, (16, 12, 50, 60)))
-    mask = Image.new("L", region.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), radius=radius, fill=255)
-    canvas.paste(region, (x0, y0), mask)
-    outlines.rounded_rectangle(box, radius=radius, outline=(160, 140, 235, 130), width=2)
-
-
-def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
-    """rank: نص جاهز مثل 'TOP 2%' أو None إذا ما في ترتيب"""
+def _render_own_card(avatar, name, weapon, arts, imgs):
     import random
 
-    from PIL import Image, ImageDraw, ImageFilter
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
     splash, weapon_img, art_imgs = imgs[0], imgs[1], imgs[2:]
-    W, H = 1500, 900
-    PB = H - 30  # أسفل اللوحات
-    STRIP_Y = 360
-    FLOOR = STRIP_Y + 260
-    SHADOW = (12, 9, 40)
+    W, H = 1500, 830
+    FLOOR = 690
 
-    def txt(d, xy, s, f, fill=WHITE, anchor="la", stroke=0, shadow=False):
-        if shadow:
+    def font(size):
+        for path in FONT_FILES:
             try:
-                d.text((xy[0] + 2, xy[1] + 3), s, font=f, fill=SHADOW, anchor=anchor)
-            except ValueError:
-                pass
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+
+    def txt(d, xy, s, f, fill=WHITE, anchor="la", stroke=0):
         kw = {"stroke_width": stroke, "stroke_fill": (10, 8, 30)} if stroke else {}
         try:
             d.text(xy, s, font=f, fill=fill, anchor=anchor, **kw)
@@ -611,13 +532,13 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
                 x -= w / 2
             d.text((x, y), s, font=f, fill=fill)
 
-    def fit(d, s, start, limit, minimum=20, weight="bold"):
+    def fit(d, s, start, limit, minimum=22):
         size = start
-        while size > minimum and d.textlength(s, font=_font(size, weight)) > limit:
+        while size > minimum and d.textlength(s, font=font(size)) > limit:
             size -= 2
-        return _font(size, weight)
+        return font(size)
 
-    # ---------- سماء ليل ----------
+    # ---------- سماء ليل مثل صورة القروب ----------
     canvas = Image.new("RGBA", (W, H))
     d = ImageDraw.Draw(canvas)
     stops = [
@@ -639,11 +560,12 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         d.line([(0, y), (W, y)], fill=c + (255,))
 
     rnd = random.Random(7)
-    for _ in range(120):
-        x, y = rnd.randint(0, W), rnd.randint(0, int(H * 0.5))
+    for _ in range(110):
+        x, y = rnd.randint(0, W), rnd.randint(0, int(H * 0.55))
         r = rnd.choice([1, 1, 1, 2])
         d.ellipse((x - r, y - r, x + r, y + r), fill=(230, 225, 255, rnd.randint(70, 200)))
 
+    # هلال رفيع مائل + توهج
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ImageDraw.Draw(glow).ellipse((395, 70, 495, 170), fill=(190, 180, 255, 55))
     canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(28)))
@@ -654,7 +576,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
     m = m.rotate(-28, resample=Image.BICUBIC)
     canvas.paste(Image.new("RGBA", m.size, (226, 220, 250, 255)), (350, 40), m)
 
-    # غيوم خلفية
+    # غيوم خلفية بين الأعمدة
     back = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     bd = ImageDraw.Draw(back)
     for cx, cy, rx, ry, a in (
@@ -662,12 +584,12 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         (700, 400, 330, 60, 60),
         (1150, 440, 300, 60, 70),
         (1420, 400, 200, 50, 60),
-        (480, 520, 260, 60, 70),
+        (480, 500, 260, 60, 70),
     ):
         bd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(110, 92, 176, int(a * 1.5)))
     canvas.alpha_composite(back.filter(ImageFilter.GaussianBlur(26)))
 
-    # الأعمدة
+    # الأعمدة (بعضها ورا لوحة الأرقام)
     cols = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     cd = ImageDraw.Draw(cols)
     for cx, top, w, tone, op in (
@@ -682,78 +604,58 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         _column(cd, cx, top, w, FLOOR, tone, op)
     canvas.alpha_composite(cols.filter(ImageFilter.GaussianBlur(1.3)))
 
-    # أرضية الجسر + المشهد (الجسر والبنت والغيوم) في النص
+    # أرضية لامعة + ضباب أمام قواعد الأعمدة
     floor = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     fd = ImageDraw.Draw(floor)
-    fd.rectangle((0, FLOOR, W, FLOOR + 14), fill=(132, 118, 190, 170))
-    fd.rectangle((0, FLOOR + 14, W, H), fill=(18, 14, 48, 190))
+    fd.rectangle((0, FLOOR, W, FLOOR + 14), fill=(112, 96, 176, 150))
+    fd.rectangle((0, FLOOR + 14, W, H), fill=(18, 14, 48, 175))
     canvas.alpha_composite(floor.filter(ImageFilter.GaussianBlur(2)))
-    scene = _scene_strip(2.0)
-    if scene is not None:
-        canvas.alpha_composite(scene, (150, STRIP_Y))
-
     fog = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     fgd = ImageDraw.Draw(fog)
     for cx, cy, rx, ry, a in (
-        (120, FLOOR - 30, 260, 70, 105),
-        (1350, FLOOR - 20, 300, 80, 105),
-        (700, H - 20, 800, 60, 80),
+        (120, 640, 260, 70, 105),
+        (520, 660, 300, 80, 110),
+        (900, 640, 320, 70, 105),
+        (1300, 655, 300, 80, 110),
+        (700, 770, 700, 70, 90),
+        (150, 790, 300, 60, 80),
+        (1250, 790, 360, 60, 80),
     ):
-        fgd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(140, 120, 200, int(a * 1.2)))
+        fgd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(140, 120, 200, int(a * 1.35)))
     canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(30)))
 
-    # ---------- صورة الشخصية ----------
+    # ---------- صورة الشخصية (مع الشفافية) ----------
     if splash is not None:
         scale = H / splash.height
         rw = int(splash.width * scale)
         big = splash.resize((rw, H))
         left = max(0, (rw - 500) // 2)
         canvas.alpha_composite(big.crop((left, 0, left + 500, H)), (0, 0))
-    shade = Image.new("RGBA", (500, 280))
+    shade = Image.new("RGBA", (500, 240))
     sd = ImageDraw.Draw(shade)
-    for y in range(280):
-        sd.line([(0, y), (500, y)], fill=(12, 8, 38, int(235 * (y / 280) ** 1.2)))
-    canvas.alpha_composite(shade, (0, H - 280))
+    for y in range(240):
+        sd.line([(0, y), (500, y)], fill=(12, 8, 38, int(225 * y / 240)))
+    canvas.alpha_composite(shade, (0, H - 240))
 
-    # ---------- لوحات زجاجية (كبيرة تملأ الطول) ----------
-    ART_TOP, ART_H, ART_GAP = 206, 126, 8
+    # ---------- لوحات زجاجية ----------
     outlines = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     od = ImageDraw.Draw(outlines)
-    _glass2(canvas, od, (520, 30, 985, PB), 22)
-    _glass2(canvas, od, (1000, 30, 1470, 190), 18)
+    _glass(canvas, od, (520, 30, 985, H - 30), 22)
+    _glass(canvas, od, (1000, 30, 1470, 170), 18)
     for i in range(5):
-        y = ART_TOP + i * (ART_H + ART_GAP)
-        _glass2(canvas, od, (1000, y, 1470, y + ART_H), 18)
+        y = 190 + i * 122
+        _glass(canvas, od, (1000, y, 1470, y + 112), 18)
     canvas.alpha_composite(outlines)
     d = ImageDraw.Draw(canvas)
 
-    # ---------- الاسم + الترتيب ----------
+    # ---------- الاسم ----------
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
     cons = len(avatar.get("talentIdList") or [])
-    ny = H - 150
-    if rank:
-        rf = _font(24, "xbold")
-        rw_ = int(d.textlength(rank, font=rf))
-        pill = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        pd = ImageDraw.Draw(pill)
-        pd.rounded_rectangle(
-            (30, ny - 62, 30 + rw_ + 40, ny - 18),
-            radius=22,
-            fill=(60, 44, 10, 215),
-            outline=(255, 214, 120, 255),
-            width=2,
-        )
-        canvas.alpha_composite(pill)
-        d = ImageDraw.Draw(canvas)
-        txt(d, (50, ny - 40), rank, rf, GOLD, "lm")
-    txt(d, (30, ny), name, fit(d, name, 58, 450, 28, "xbold"), WHITE, stroke=2)
-    lf = _font(30, "semi")
-    txt(d, (32, ny + 74), f"Lv. {lvl}", lf, GOLD, stroke=2)
-    lw = d.textlength(f"Lv. {lvl}", font=lf)
-    txt(d, (32 + lw + 26, ny + 74), f"C{cons}", lf, GOLD, stroke=2)
+    txt(d, (30, H - 140), name, fit(d, name, 54, 450), WHITE, stroke=2)
+    txt(d, (30, H - 75), f"Lv. {lvl}    C{cons}", font(30), GOLD, stroke=2)
 
-    # ---------- الحقوق ----------
-    cf = _font(28, "semi")
+    # ---------- الحقوق: مربع بأطراف دائرية + أيقونات ----------
+    cf = font(28)
     tw = int(d.textlength(CREDIT, font=cf))
     bx0, by0, bh = 22, 16, 52
     bw = tw + 38
@@ -775,16 +677,16 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         ix += 46 + 10
     d = ImageDraw.Draw(canvas)
 
-    # ---------- الإحصائيات (تتوزع على كامل طول اللوحة) ----------
+    # ---------- الإحصائيات ----------
     fp = avatar.get("fightPropMap") or {}
     rows = [
-        ("HP", f"{fp.get('2000', 0):.0f}", False),
-        ("ATK", f"{fp.get('2001', 0):.0f}", False),
-        ("DEF", f"{fp.get('2002', 0):.0f}", False),
-        ("Elemental Mastery", f"{fp.get('28', 0):.0f}", False),
-        ("Crit Rate", f"{fp.get('20', 0) * 100:.1f}%", True),
-        ("Crit DMG", f"{fp.get('22', 0) * 100:.1f}%", True),
-        ("Energy Recharge", f"{fp.get('23', 0) * 100:.1f}%", False),
+        ("HP", f"{fp.get('2000', 0):.0f}"),
+        ("ATK", f"{fp.get('2001', 0):.0f}"),
+        ("DEF", f"{fp.get('2002', 0):.0f}"),
+        ("Elemental Mastery", f"{fp.get('28', 0):.0f}"),
+        ("Crit Rate", f"{fp.get('20', 0) * 100:.1f}%"),
+        ("Crit DMG", f"{fp.get('22', 0) * 100:.1f}%"),
+        ("Energy Recharge", f"{fp.get('23', 0) * 100:.1f}%"),
     ]
     best = None
     for key, lab in (
@@ -801,116 +703,67 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         if v > 0 and (best is None or v > best[1]):
             best = (lab, v)
     if best:
-        rows.append((best[0], f"{best[1] * 100:.1f}%", False))
+        rows.append((best[0], f"{best[1] * 100:.1f}%"))
     if fp.get("26", 0) > 0:
-        rows.append(("Healing Bonus", f"{fp['26'] * 100:.1f}%", False))
-    top, bottom = 52, PB - 130
-    pitch = min(104, (bottom - top) / len(rows))
-    vsize = int(min(52, pitch * 0.52))
-    lsize = int(min(31, pitch * 0.34))
-    vfont = _font(vsize, "dxbold")
-    y = top
-    for lab, val, crit in rows:
-        vw = d.textlength(val, font=vfont)
-        ty = y + (pitch - vsize) / 2 - 4
-        txt(d, (556, ty + vsize * 0.22), lab, fit(d, lab, lsize, 395 - vw - 16, 18, "medium"), LILAC)
-        txt(d, (950, ty), val, vfont, GOLD if crit else WHITE, "ra", shadow=True)
-        ly = int(y + pitch - 4)
-        d.line([(556, ly), (950, ly)], fill=(130, 118, 205), width=1)
-        y += pitch
+        rows.append(("Healing Bonus", f"{fp['26'] * 100:.1f}%"))
+    y = 56
+    for lab, val in rows:
+        vw = d.textlength(val, font=font(36))
+        txt(d, (555, y + 6), lab, fit(d, lab, 27, 395 - vw - 16, 18), LILAC)
+        txt(d, (950, y), val, font(36), WHITE, "ra")
+        d.line([(555, y + 52), (950, y + 52)], fill=(150, 135, 225), width=1)
+        y += 68
     total_cv = sum(artifact_cv(a) for a in arts)
-    txt(d, (556, PB - 88), "Total Crit Value", _font(29, "semi"), GOLD)
-    txt(d, (950, PB - 106), f"{total_cv:.1f}", _font(56, "dxbold"), GOLD, "ra", shadow=True)
+    txt(d, (555, H - 112), "Total Crit Value", font(27), GOLD)
+    txt(d, (950, H - 120), f"{total_cv:.1f}", font(42), GOLD, "ra")
 
     # ---------- السلاح ----------
     if weapon:
         flat = weapon.get("flat") or {}
         if weapon_img is not None:
-            wi = weapon_img.resize((128, 128))
-            canvas.paste(wi, (1010, 46), wi)
+            wi = weapon_img.resize((110, 110))
+            canvas.paste(wi, (1012, 45), wi)
         wname = (_store["loc"] or {}).get(str(flat.get("nameTextMapHash")), "Weapon")
         wlvl = (weapon.get("weapon") or {}).get("level", "?")
         aff = list(((weapon.get("weapon") or {}).get("affixMap") or {}).values())
         ref = f"R{aff[0] + 1}" if aff else ""
-        txt(d, (1156, 46), wname, fit(d, wname, 32, 305, 20, "xbold"), WHITE)
-        txt(d, (1156, 94), f"Lv. {wlvl}   {ref}", _font(26, "semi"), GOLD)
+        txt(d, (1140, 46), wname, fit(d, wname, 28, 320), WHITE)
+        txt(d, (1140, 88), f"Lv. {wlvl}   {ref}", font(24), GOLD)
         parts = []
         for st in flat.get("weaponStats") or []:
             lab, val = stat_text(st.get("appendPropId", ""), st.get("statValue", 0))
             parts.append(f"{lab} {val}")
         line = "   ".join(parts)
-        txt(d, (1156, 138), line, fit(d, line, 24, 305, 15, "medium"), LILAC)
+        txt(d, (1140, 124), line, fit(d, line, 22, 320, 16), LILAC)
     else:
-        txt(d, (1030, 100), "No weapon data", _font(26, "medium"), LILAC)
+        txt(d, (1030, 85), "No weapon data", font(24), LILAC)
 
     # ---------- الآرتيفاكتس ----------
     for i in range(min(5, len(arts))):
-        y = ART_TOP + i * (ART_H + ART_GAP)
+        y = 190 + i * 122
         it = arts[i]
         flat = it.get("flat") or {}
         img = art_imgs[i] if i < len(art_imgs) else None
         if img is not None:
-            ai = img.resize((108, 108))
-            canvas.paste(ai, (1004, y + 4), ai)
+            ai = img.resize((96, 96))
+            canvas.paste(ai, (1008, y + 8), ai)
         lv = max((it.get("reliquary") or {}).get("level", 1) - 1, 0)
-        txt(d, (1058, y + 98), f"+{lv}", _font(20, "bold"), GOLD, "ma", stroke=2)
+        txt(d, (1056, y + 90), f"+{lv}", font(18), GOLD, "ma", stroke=2)
         main = flat.get("reliquaryMainstat") or {}
         ml, mv = stat_text(main.get("mainPropId", ""), main.get("statValue", 0))
-        txt(d, (1124, y + 10), ml, _font(21, "medium"), LILAC)
-        txt(d, (1124, y + 36), mv, _font(42, "dxbold"), WHITE, shadow=True)
-        txt(d, (1124, y + 92), f"CV {artifact_cv(it):.1f}", _font(21, "semi"), GOLD)
-        sy = y + 8
+        txt(d, (1118, y + 8), ml, font(19), LILAC)
+        txt(d, (1118, y + 32), mv, font(36), WHITE)
+        txt(d, (1118, y + 80), f"CV {artifact_cv(it):.1f}", font(19), GOLD)
+        sy = y + 6
         for s in (flat.get("reliquarySubstats") or [])[:4]:
             pid = s.get("appendPropId", "")
             sl, sv = stat_text(pid, s.get("statValue", 0))
             col = GOLD if pid in CRIT_PROPS else WHITE
-            txt(d, (1274, sy), sl, _font(22, "medium"), LILAC)
-            txt(d, (1458, sy), sv, _font(22, "bold"), col, "ra")
-            sy += 28
+            txt(d, (1262, sy), sl, font(20), LILAC)
+            txt(d, (1458, sy), sv, font(20), col, "ra")
+            sy += 26
 
     return pil_to_jpeg(canvas)
-
-
-# ----------------------------------------------------------------------
-# ترتيب الشخصية من Akasha (غير رسمي، إذا فشل ما تطلع الشارة)
-# ----------------------------------------------------------------------
-AKASHA_URL = "https://akasha.cv/api/getCalculationsForUser/{uid}"
-
-
-def _best_rank(data, aid):
-    """يرجع أفضل نسبة توب للشخصية من رد Akasha، أو None"""
-    items = data.get("data") if isinstance(data, dict) else data
-    best = None
-    for ch in items or []:
-        if not isinstance(ch, dict) or str(ch.get("characterId")) != str(aid):
-            continue
-        calcs = ch.get("calculations") or {}
-        vals = calcs.values() if isinstance(calcs, dict) else calcs
-        for c in vals:
-            if not isinstance(c, dict):
-                continue
-            rk, out = c.get("ranking"), c.get("outOf")
-            if isinstance(rk, (int, float)) and isinstance(out, (int, float)) and rk > 0 and out > 0:
-                pct = rk / out * 100
-                if best is None or pct < best:
-                    best = pct
-    if best is None:
-        return None
-    return f"TOP {best:.1f}%" if best < 1 else f"TOP {best:.0f}%"
-
-
-async def fetch_rank(uid, aid):
-    try:
-        async with httpx.AsyncClient(
-            timeout=12, headers={"User-Agent": USER_AGENT}, follow_redirects=True
-        ) as client:
-            r = await client.get(AKASHA_URL.format(uid=uid))
-        if r.status_code != 200:
-            return None
-        return _best_rank(r.json(), aid)
-    except Exception:
-        log.warning("akasha rank unavailable", exc_info=True)
-        return None
 
 
 async def _generate_own(uid, aid):
@@ -930,9 +783,9 @@ async def _generate_own(uid, aid):
     weapon, arts = split_equipment(avatar)
     icons = [splash_icon, (weapon or {}).get("flat", {}).get("icon")]
     icons += [(x.get("flat") or {}).get("icon") for x in arts]
-    imgs, rank = await asyncio.gather(_fetch_icons(icons), fetch_rank(uid, aid))
+    imgs = await _fetch_icons(icons)
     return await asyncio.to_thread(
-        _render_own_card, avatar, char_name(aid), weapon, arts, imgs, rank
+        _render_own_card, avatar, char_name(aid), weapon, arts, imgs
     )
 
 
