@@ -254,16 +254,8 @@ def _pick_card(result, aid):
     return pil_to_jpeg(chosen.card)
 
 
-async def _generate_new(uid, aid):
-    from enkacard2 import encbanner2  # المكتبة الأحدث
-
-    async with _make_enc(encbanner2.ENC, uid, aid) as enc:
-        result = await enc.creat(1)
-    return _pick_card(result, aid)
-
-
 async def _generate_old(uid, aid):
-    from enkacard import encbanner  # المكتبة القديمة
+    from enkacard import encbanner  # المكتبة الجاهزة (بطاقة أجمل للشخصيات المدعومة)
 
     async with _make_enc(encbanner.ENC, uid, aid) as enc:
         result = await enc.creat(template=1)
@@ -271,12 +263,12 @@ async def _generate_old(uid, aid):
 
 
 async def generate_card(uid, aid):
-    """يرجع صورة JPEG لشخصية وحدة: يجرب المكتبة الأحدث أول ثم القديمة"""
+    """يجرب المكتبة الجاهزة أول، وإذا ما عرفت الشخصية يرسم البطاقة بنفسه"""
     try:
-        return await _generate_new(uid, aid)
+        return await _generate_old(uid, aid)
     except Exception:
-        log.exception("enkacard2 failed, trying enkacard")
-    return await _generate_old(uid, aid)
+        log.exception("enkacard failed, drawing own card")
+    return await _generate_own(uid, aid)
 
 
 async def get_card(uid, aid):
@@ -294,6 +286,280 @@ async def get_card(uid, aid):
             oldest = min(_cards_cache, key=lambda x: _cards_cache[x][0])
             _cards_cache.pop(oldest, None)
         return data
+
+
+
+# ----------------------------------------------------------------------
+# رسم البطاقة بنفسنا من بيانات Enka (بدون مكتبة enkacard)
+# ----------------------------------------------------------------------
+_NON_PCT = {
+    "FIGHT_PROP_HP",
+    "FIGHT_PROP_ATTACK",
+    "FIGHT_PROP_DEFENSE",
+    "FIGHT_PROP_ELEMENT_MASTERY",
+    "FIGHT_PROP_BASE_ATTACK",
+}
+STAT_LABELS = {
+    "FIGHT_PROP_HP": "HP",
+    "FIGHT_PROP_HP_PERCENT": "HP%",
+    "FIGHT_PROP_ATTACK": "ATK",
+    "FIGHT_PROP_ATTACK_PERCENT": "ATK%",
+    "FIGHT_PROP_DEFENSE": "DEF",
+    "FIGHT_PROP_DEFENSE_PERCENT": "DEF%",
+    "FIGHT_PROP_ELEMENT_MASTERY": "EM",
+    "FIGHT_PROP_CHARGE_EFFICIENCY": "ER",
+    "FIGHT_PROP_CRITICAL": "Crit Rate",
+    "FIGHT_PROP_CRITICAL_HURT": "Crit DMG",
+    "FIGHT_PROP_HEAL_ADD": "Healing",
+    "FIGHT_PROP_FIRE_ADD_HURT": "Pyro DMG",
+    "FIGHT_PROP_WATER_ADD_HURT": "Hydro DMG",
+    "FIGHT_PROP_WIND_ADD_HURT": "Anemo DMG",
+    "FIGHT_PROP_ELEC_ADD_HURT": "Electro DMG",
+    "FIGHT_PROP_ICE_ADD_HURT": "Cryo DMG",
+    "FIGHT_PROP_ROCK_ADD_HURT": "Geo DMG",
+    "FIGHT_PROP_GRASS_ADD_HURT": "Dendro DMG",
+    "FIGHT_PROP_PHYSICAL_ADD_HURT": "Physical DMG",
+    "FIGHT_PROP_BASE_ATTACK": "ATK",
+}
+SLOT_ORDER = [
+    "EQUIP_BRACER",
+    "EQUIP_NECKLACE",
+    "EQUIP_SHOES",
+    "EQUIP_RING",
+    "EQUIP_DRESS",
+]
+FONT_FILES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def stat_text(prop, value):
+    label = STAT_LABELS.get(prop, prop.replace("FIGHT_PROP_", "").title())
+    if prop in _NON_PCT:
+        return label, f"{value:.0f}"
+    return label, f"{value:.1f}%"
+
+
+def split_equipment(avatar):
+    weapon = None
+    arts = []
+    for it in avatar.get("equipList") or []:
+        if "weapon" in it:
+            weapon = it
+        elif "reliquary" in it:
+            arts.append(it)
+    arts.sort(
+        key=lambda x: SLOT_ORDER.index((x.get("flat") or {}).get("equipType"))
+        if (x.get("flat") or {}).get("equipType") in SLOT_ORDER
+        else 9
+    )
+    return weapon, arts[:5]
+
+
+def artifact_cv(item):
+    subs = (item.get("flat") or {}).get("reliquarySubstats") or []
+    cv = 0.0
+    for s in subs:
+        if s.get("appendPropId") == "FIGHT_PROP_CRITICAL":
+            cv += 2 * s.get("statValue", 0)
+        elif s.get("appendPropId") == "FIGHT_PROP_CRITICAL_HURT":
+            cv += s.get("statValue", 0)
+    return cv
+
+
+async def _fetch_icons(icons):
+    from PIL import Image
+
+    async with httpx.AsyncClient(
+        timeout=25, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+    ) as client:
+
+        async def one(icon):
+            if not icon:
+                return None
+            try:
+                r = await client.get(ENKA_UI.format(icon=icon))
+                if r.status_code == 200 and r.content:
+                    return Image.open(io.BytesIO(r.content)).convert("RGBA")
+            except Exception:
+                log.exception("icon failed: %s", icon)
+            return None
+
+        return await asyncio.gather(*[one(i) for i in icons])
+
+
+def _render_own_card(avatar, name, weapon, arts, imgs):
+    from PIL import Image, ImageDraw, ImageFont
+
+    splash, weapon_img, art_imgs = imgs[0], imgs[1], imgs[2:]
+    W, H = 1500, 830
+
+    def font(size):
+        for path in FONT_FILES:
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+
+    def txt(d, xy, s, f, fill=(255, 255, 255), anchor="la"):
+        try:
+            d.text(xy, s, font=f, fill=fill, anchor=anchor)
+        except ValueError:
+            x, y = xy
+            w = d.textlength(s, font=f)
+            if anchor[0] == "r":
+                x -= w
+            elif anchor[0] == "m":
+                x -= w / 2
+            d.text((x, y), s, font=f, fill=fill)
+
+    # خلفية متدرجة
+    canvas = Image.new("RGBA", (W, H))
+    d = ImageDraw.Draw(canvas)
+    for y in range(H):
+        k = y / H
+        d.line(
+            [(0, y), (W, y)],
+            fill=(int(34 - 14 * k), int(36 - 14 * k), int(52 - 20 * k), 255),
+        )
+
+    # صورة الشخصية
+    if splash is not None:
+        scale = H / splash.height
+        rw = int(splash.width * scale)
+        big = splash.resize((rw, H))
+        left = max(0, (rw - 520) // 2)
+        canvas.paste(big.crop((left, 0, left + 520, H)), (0, 0))
+    shade = Image.new("RGBA", (520, 260))
+    sd = ImageDraw.Draw(shade)
+    for y in range(260):
+        sd.line([(0, y), (520, y)], fill=(10, 10, 16, int(235 * y / 260)))
+    canvas.alpha_composite(shade, (0, H - 260))
+
+    d = ImageDraw.Draw(canvas)
+    lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
+    cons = len(avatar.get("talentIdList") or [])
+    txt(d, (30, H - 140), name, font(52))
+    txt(d, (30, H - 75), f"Lv. {lvl}    C{cons}", font(30), (255, 214, 120))
+
+    # الإحصائيات
+    d.rounded_rectangle((540, 30, 1010, H - 30), radius=22, fill=(40, 42, 60, 255))
+    fp = avatar.get("fightPropMap") or {}
+    rows = [
+        ("HP", f"{fp.get('2000', 0):.0f}"),
+        ("ATK", f"{fp.get('2001', 0):.0f}"),
+        ("DEF", f"{fp.get('2002', 0):.0f}"),
+        ("Elemental Mastery", f"{fp.get('28', 0):.0f}"),
+        ("Crit Rate", f"{fp.get('20', 0) * 100:.1f}%"),
+        ("Crit DMG", f"{fp.get('22', 0) * 100:.1f}%"),
+        ("Energy Recharge", f"{fp.get('23', 0) * 100:.1f}%"),
+    ]
+    best = None
+    for key, lab in (
+        ("30", "Physical DMG"),
+        ("40", "Pyro DMG"),
+        ("41", "Electro DMG"),
+        ("42", "Hydro DMG"),
+        ("43", "Dendro DMG"),
+        ("44", "Anemo DMG"),
+        ("45", "Geo DMG"),
+        ("46", "Cryo DMG"),
+    ):
+        v = fp.get(key, 0)
+        if v > 0 and (best is None or v > best[1]):
+            best = (lab, v)
+    if best:
+        rows.append((best[0], f"{best[1] * 100:.1f}%"))
+    if fp.get("26", 0) > 0:
+        rows.append(("Healing Bonus", f"{fp['26'] * 100:.1f}%"))
+    y = 60
+    for lab, val in rows:
+        txt(d, (575, y + 4), lab, font(26), (205, 208, 225))
+        txt(d, (975, y), val, font(34), (255, 255, 255), "ra")
+        d.line([(575, y + 52), (975, y + 52)], fill=(60, 63, 85, 255), width=2)
+        y += 70
+    total_cv = sum(artifact_cv(a) for a in arts)
+    txt(d, (575, H - 116), "Total Crit Value", font(26), (255, 214, 120))
+    txt(d, (975, H - 125), f"{total_cv:.1f}", font(40), (255, 214, 120), "ra")
+
+    # السلاح
+    d.rounded_rectangle((1030, 30, 1470, 170), radius=18, fill=(40, 42, 60, 255))
+    if weapon:
+        flat = weapon.get("flat") or {}
+        if weapon_img is not None:
+            wi = weapon_img.resize((110, 110))
+            canvas.paste(wi, (1042, 45), wi)
+        wname = (_store["loc"] or {}).get(str(flat.get("nameTextMapHash")), "Weapon")
+        wlvl = (weapon.get("weapon") or {}).get("level", "?")
+        aff = list(((weapon.get("weapon") or {}).get("affixMap") or {}).values())
+        ref = f"R{aff[0] + 1}" if aff else ""
+        txt(d, (1170, 48), wname[:24], font(26))
+        txt(d, (1170, 88), f"Lv. {wlvl}   {ref}", font(22), (255, 214, 120))
+        parts = []
+        for st in flat.get("weaponStats") or []:
+            lab, val = stat_text(st.get("appendPropId", ""), st.get("statValue", 0))
+            parts.append(f"{lab} {val}")
+        txt(d, (1170, 124), "   ".join(parts), font(20), (205, 208, 225))
+    else:
+        txt(d, (1050, 85), "No weapon data", font(24), (205, 208, 225))
+
+    # الآرتيفاكتس
+    y0 = 190
+    for i in range(5):
+        y = y0 + i * 122
+        d.rounded_rectangle((1030, y, 1470, y + 112), radius=18, fill=(40, 42, 60, 255))
+        if i >= len(arts):
+            continue
+        it = arts[i]
+        flat = it.get("flat") or {}
+        img = art_imgs[i] if i < len(art_imgs) else None
+        if img is not None:
+            ai = img.resize((96, 96))
+            canvas.paste(ai, (1038, y + 8), ai)
+        lv = max((it.get("reliquary") or {}).get("level", 1) - 1, 0)
+        txt(d, (1086, y + 92), f"+{lv}", font(18), (255, 214, 120), "ma")
+        main = flat.get("reliquaryMainstat") or {}
+        ml, mv = stat_text(main.get("mainPropId", ""), main.get("statValue", 0))
+        txt(d, (1146, y + 10), ml, font(18), (205, 208, 225))
+        txt(d, (1146, y + 34), mv, font(34))
+        txt(d, (1146, y + 80), f"CV {artifact_cv(it):.1f}", font(18), (255, 214, 120))
+        sy = y + 8
+        for s in (flat.get("reliquarySubstats") or [])[:4]:
+            sl, sv = stat_text(s.get("appendPropId", ""), s.get("statValue", 0))
+            txt(d, (1282, sy), sl, font(17), (205, 208, 225))
+            txt(d, (1460, sy), sv, font(17), (255, 255, 255), "ra")
+            sy += 25
+
+    return pil_to_jpeg(canvas)
+
+
+async def _generate_own(uid, aid):
+    await load_store()
+    data = await fetch_player(uid)
+    avatar = None
+    for a in data.get("avatarInfoList") or []:
+        if str(a.get("avatarId")) == str(aid):
+            avatar = a
+            break
+    if avatar is None:
+        raise RuntimeError("character details are not public")
+    side = ((_store["chars"] or {}).get(str(aid)) or {}).get("SideIconName")
+    splash_icon = (
+        side.replace("UI_AvatarIcon_Side_", "UI_Gacha_AvatarImg_") if side else None
+    )
+    weapon, arts = split_equipment(avatar)
+    icons = [splash_icon, (weapon or {}).get("flat", {}).get("icon")]
+    icons += [(x.get("flat") or {}).get("icon") for x in arts]
+    imgs = await _fetch_icons(icons)
+    return await asyncio.to_thread(
+        _render_own_card, avatar, char_name(aid), weapon, arts, imgs
+    )
 
 
 def text_build(data, avatar_id):
@@ -498,7 +764,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     sent = True
             except Exception as ex:
                 log.exception("card generation failed")
-                new_char = isinstance(ex, AttributeError)
+                new_char = False
             if not sent:
                 txt = text_build(data, aid)
                 if txt:
