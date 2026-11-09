@@ -220,17 +220,21 @@ def pil_to_jpeg(img):
     return buf.getvalue()
 
 
-async def generate_card(uid, aid):
-    """يرجع صورة JPEG لشخصية وحدة فقط"""
-    from enkacard import encbanner  # يتحمل أول مرة فقط
+def _make_enc(cls, uid, aid):
+    """ينشئ ENC بأكثر إعداد تدعمه المكتبة"""
+    for kwargs in (
+        {"lang": "en", "character_id": str(aid)},
+        {"lang": "en"},
+        {},
+    ):
+        try:
+            return cls(uid=uid, **kwargs)
+        except TypeError:
+            continue
+    raise TypeError("cannot create ENC")
 
-    try:
-        ctx_mgr = encbanner.ENC(uid=uid, lang="en", character_id=str(aid))
-    except TypeError:
-        ctx_mgr = encbanner.ENC(uid=uid, lang="en")
-    async with ctx_mgr as enc:
-        result = await enc.creat(template=1)
 
+def _pick_card(result, aid):
     items = [i for i in result.card if getattr(i, "card", None) is not None]
     chosen = None
     for item in items:
@@ -246,8 +250,33 @@ async def generate_card(uid, aid):
     if chosen is None and len(items) == 1:
         chosen = items[0]
     if chosen is None:
-        raise RuntimeError("card not found in enkacard result")
+        raise RuntimeError("card not found in library result")
     return pil_to_jpeg(chosen.card)
+
+
+async def _generate_new(uid, aid):
+    from enkacard2 import encbanner2  # المكتبة الأحدث
+
+    async with _make_enc(encbanner2.ENC, uid, aid) as enc:
+        result = await enc.creat(1)
+    return _pick_card(result, aid)
+
+
+async def _generate_old(uid, aid):
+    from enkacard import encbanner  # المكتبة القديمة
+
+    async with _make_enc(encbanner.ENC, uid, aid) as enc:
+        result = await enc.creat(template=1)
+    return _pick_card(result, aid)
+
+
+async def generate_card(uid, aid):
+    """يرجع صورة JPEG لشخصية وحدة: يجرب المكتبة الأحدث أول ثم القديمة"""
+    try:
+        return await _generate_new(uid, aid)
+    except Exception:
+        log.exception("enkacard2 failed, trying enkacard")
+    return await _generate_old(uid, aid)
 
 
 async def get_card(uid, aid):
