@@ -858,7 +858,8 @@ async def send_account(message, uid):
         caption += "\nاضغط على شخصية عشان تشوف البيلد 👇"
     else:
         caption += "\nما في شخصيات معروضة في البروفايل (من اللعبة حط شخصيات في العرض)."
-    markup = InlineKeyboardMarkup(rows) if rows else None
+    rows.insert(0, [InlineKeyboardButton("🔄 تغيير الـ UID", callback_data="chg")])
+    markup = InlineKeyboardMarkup(rows)
 
     img = None
     url = pfp_url(p)
@@ -959,6 +960,15 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("تم الربط ✅")
         await q.edit_message_text(
             f"تم ربط الـ UID: {uid} ✅\nاكتب  حسابي  عشان تشوف البروفايل."
+        )
+        return
+
+    # ---- تغيير UID ----
+    if kind == "chg":
+        await q.answer()
+        await ctx.bot.send_message(
+            q.message.chat_id,
+            "أرسل الـ UID الجديد (أرقام فقط) وراح أسألك تأكد الربط ✅",
         )
         return
 
