@@ -371,6 +371,132 @@ LILAC = (214, 204, 255)
 GOLD = (255, 214, 120)
 WHITE = (255, 255, 255)
 CRIT_PROPS = {"FIGHT_PROP_CRITICAL", "FIGHT_PROP_CRITICAL_HURT"}
+_ICON_CACHE = {}
+
+
+def _social_icon(kind, size=46):
+    """أيقونات انستا / تلجرام / تيك توك مرسومة بالكود"""
+    key = (kind, size)
+    if key in _ICON_CACHE:
+        return _ICON_CACHE[key]
+    from PIL import Image, ImageDraw
+
+    S = 4
+    N = 100 * S
+    im = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+
+    def P(pts, dx=0, dy=0):
+        return [((x + dx) * S, (y + dy) * S) for x, y in pts]
+
+    if kind == "telegram":
+        d.ellipse((0, 0, N - 1, N - 1), fill=(36, 161, 222, 255))
+        d.polygon(P([(21, 48), (79, 25), (67, 77), (49, 63), (40, 73), (38, 57)]), fill=WHITE)
+        d.polygon(P([(38, 57), (72, 33), (48, 62), (40, 73)]), fill=(196, 214, 232, 255))
+    elif kind == "instagram":
+        grad = Image.new("RGBA", (N, N))
+        gd = ImageDraw.Draw(grad)
+        stops = [
+            (0.0, (81, 91, 212)),
+            (0.40, (214, 41, 118)),
+            (0.75, (250, 126, 30)),
+            (1.0, (254, 218, 119)),
+        ]
+        for y in range(N):
+            t = y / N
+            for i in range(len(stops) - 1):
+                t0, c0 = stops[i]
+                t1, c1 = stops[i + 1]
+                if t0 <= t <= t1:
+                    k = (t - t0) / (t1 - t0)
+                    col = tuple(int(c0[j] + (c1[j] - c0[j]) * k) for j in range(3))
+                    break
+            gd.line([(0, y), (N, y)], fill=col + (255,))
+        mask = Image.new("L", (N, N), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, N - 1, N - 1), radius=26 * S, fill=255)
+        im.paste(grad, (0, 0), mask)
+        d.rounded_rectangle((22 * S, 22 * S, 78 * S, 78 * S), radius=18 * S, outline=WHITE, width=6 * S)
+        d.ellipse((33 * S, 33 * S, 67 * S, 67 * S), outline=WHITE, width=6 * S)
+        d.ellipse((64 * S, 27 * S, 72 * S, 35 * S), fill=WHITE)
+    else:  # tiktok
+        d.ellipse((0, 0, N - 1, N - 1), fill=(14, 14, 18, 255))
+
+        def note(color, dx, dy):
+            d.rectangle(((50 + dx) * S, (20 + dy) * S, (60 + dx) * S, (63 + dy) * S), fill=color)
+            d.ellipse(((31 + dx) * S, (52 + dy) * S, (57 + dx) * S, (78 + dy) * S), fill=color)
+            d.polygon(
+                P([(60, 20), (63, 31), (70, 38), (79, 40), (79, 51), (71, 49), (60, 43)], dx, dy),
+                fill=color,
+            )
+
+        note((37, 244, 238, 255), -3, -2)
+        note((254, 44, 85, 255), 3, 2)
+        note(WHITE + (255,), 0, 0)
+    out = im.resize((size, size), Image.LANCZOS)
+    _ICON_CACHE[key] = out
+    return out
+
+
+def _column(cd, cx, top, w, floor, tone=1.0, open_cap=False):
+    """عمود مثل أعمدة صورة القروب"""
+
+    def col(r, g, b):
+        return (int(r * tone), int(g * tone), int(b * tone))
+
+    base, lite, dark = col(104, 90, 150), col(132, 118, 178), col(66, 54, 108)
+    disc = col(154, 140, 196)
+    cap_h = int(w * 0.36)
+    sx0, sx1 = cx - w // 2, cx + w // 2
+    body_top = top + cap_h
+    cd.rectangle((sx0, body_top, sx1, floor), fill=base + (240,))
+    cd.rectangle((cx + w // 6, body_top, sx1, floor), fill=dark + (130,))
+    cd.rectangle((sx0, body_top, sx0 + max(3, w // 12), floor), fill=lite + (120,))
+    for k in range(1, 6):
+        x = sx0 + k * w // 6
+        cd.line([(x, body_top), (x, floor)], fill=dark + (95,), width=2)
+    for k in range(3):
+        yb = body_top + int(w * 0.05) + k * int(w * 0.13)
+        cd.rounded_rectangle(
+            (sx0 - int(w * 0.07), yb, sx1 + int(w * 0.07), yb + int(w * 0.07)),
+            radius=int(w * 0.035),
+            fill=lite + (240,),
+        )
+    cw = int(w * 1.45)
+    if open_cap:
+        gap_top = top + int(cap_h * 0.5)
+        gap_bot = body_top - int(cap_h * 0.1)
+        for k in range(5):
+            x = cx - cw // 2 + int(cw * (k + 0.5) / 5)
+            cd.rectangle((x - 3, gap_top, x + 3, gap_bot), fill=dark + (230,))
+        cd.rounded_rectangle(
+            (cx - cw // 2, gap_bot, cx + cw // 2, gap_bot + int(cap_h * 0.45)),
+            radius=int(cap_h * 0.2),
+            fill=lite + (245,),
+        )
+    cd.rounded_rectangle(
+        (cx - cw // 2, top, cx + cw // 2, top + int(cap_h * 0.5)),
+        radius=int(cap_h * 0.25),
+        fill=lite + (245,),
+    )
+    cd.ellipse(
+        (cx - cw // 2, top - int(cap_h * 0.2), cx + cw // 2, top + int(cap_h * 0.3)),
+        fill=disc + (245,),
+    )
+
+
+def _glass(canvas, outlines, box, radius=20):
+    """لوحة زجاجية: تطمس اللي وراها وتغمّقه شوي، فتبان الأعمدة والغيوم وراها"""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    x0, y0, x1, y1 = box
+    region = canvas.crop(box).filter(ImageFilter.GaussianBlur(2.5))
+    region = Image.alpha_composite(region, Image.new("RGBA", region.size, (16, 12, 50, 105)))
+    mask = Image.new("L", region.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), radius=radius, fill=255)
+    canvas.paste(region, (x0, y0), mask)
+    outlines.rounded_rectangle(
+        box, radius=radius, outline=(160, 140, 235, 120), width=2
+    )
 
 
 def _render_own_card(avatar, name, weapon, arts, imgs):
@@ -380,6 +506,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs):
 
     splash, weapon_img, art_imgs = imgs[0], imgs[1], imgs[2:]
     W, H = 1500, 830
+    FLOOR = 690
 
     def font(size):
         for path in FONT_FILES:
@@ -411,53 +538,91 @@ def _render_own_card(avatar, name, weapon, arts, imgs):
             size -= 2
         return font(size)
 
-    # ---------- خلفية ليل بنفسجي (مثل صورة القروب) ----------
+    # ---------- سماء ليل مثل صورة القروب ----------
     canvas = Image.new("RGBA", (W, H))
     d = ImageDraw.Draw(canvas)
-    top, mid, bot = (14, 16, 50), (40, 34, 98), (96, 80, 168)
+    stops = [
+        (0.0, (11, 12, 41)),
+        (0.40, (22, 22, 64)),
+        (0.62, (46, 38, 98)),
+        (0.85, (66, 54, 122)),
+        (1.0, (30, 26, 70)),
+    ]
     for y in range(H):
-        k = y / H
-        if k < 0.55:
-            t = k / 0.55
-            c = tuple(int(top[i] + (mid[i] - top[i]) * t) for i in range(3))
-        else:
-            t = (k - 0.55) / 0.45
-            c = tuple(int(mid[i] + (bot[i] - mid[i]) * t) for i in range(3))
+        t = y / H
+        for i in range(len(stops) - 1):
+            t0, c0 = stops[i]
+            t1, c1 = stops[i + 1]
+            if t0 <= t <= t1:
+                k = (t - t0) / (t1 - t0)
+                c = tuple(int(c0[j] + (c1[j] - c0[j]) * k) for j in range(3))
+                break
         d.line([(0, y), (W, y)], fill=c + (255,))
 
     rnd = random.Random(7)
-    for _ in range(90):
-        x, y = rnd.randint(0, W), rnd.randint(0, int(H * 0.6))
-        r = rnd.choice([1, 1, 2])
-        d.ellipse((x - r, y - r, x + r, y + r), fill=(235, 230, 255, rnd.randint(90, 220)))
+    for _ in range(110):
+        x, y = rnd.randint(0, W), rnd.randint(0, int(H * 0.55))
+        r = rnd.choice([1, 1, 1, 2])
+        d.ellipse((x - r, y - r, x + r, y + r), fill=(230, 225, 255, rnd.randint(70, 200)))
 
-    # أعمدة خفيفة على الجوانب
+    # هلال رفيع مائل + توهج
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((395, 70, 495, 170), fill=(190, 180, 255, 55))
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(28)))
+    m = Image.new("L", (220, 220), 0)
+    md = ImageDraw.Draw(m)
+    md.ellipse((50, 50, 150, 150), fill=255)
+    md.ellipse((68, 40, 160, 132), fill=0)
+    m = m.rotate(-28, resample=Image.BICUBIC)
+    canvas.paste(Image.new("RGBA", m.size, (226, 220, 250, 255)), (350, 40), m)
+
+    # غيوم خلفية بين الأعمدة
+    back = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(back)
+    for cx, cy, rx, ry, a in (
+        (200, 430, 260, 55, 70),
+        (700, 400, 330, 60, 60),
+        (1150, 440, 300, 60, 70),
+        (1420, 400, 200, 50, 60),
+        (480, 500, 260, 60, 70),
+    ):
+        bd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(110, 92, 176, int(a * 1.5)))
+    canvas.alpha_composite(back.filter(ImageFilter.GaussianBlur(26)))
+
+    # الأعمدة (بعضها ورا لوحة الأرقام)
     cols = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     cd = ImageDraw.Draw(cols)
-    for cx, top_y in ((38, 170), (452, 230)):
-        cd.rectangle((cx - 26, top_y, cx + 26, H), fill=(70, 60, 140, 120))
-        cd.rectangle((cx - 38, top_y - 22, cx + 38, top_y), fill=(90, 78, 165, 140))
-    canvas.alpha_composite(cols.filter(ImageFilter.GaussianBlur(2)))
-
-    # هلال
-    moon = Image.new("L", (W, H), 0)
-    md = ImageDraw.Draw(moon)
-    md.ellipse((330, 60, 430, 160), fill=255)
-    md.ellipse((356, 48, 456, 148), fill=0)
-    canvas.paste(Image.new("RGBA", (W, H), (236, 232, 255, 255)), (0, 0), moon)
-
-    # غيوم
-    clouds = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    cl = ImageDraw.Draw(clouds)
-    for cx, cy, rx, ry in (
-        (150, H - 40, 260, 90),
-        (520, H - 10, 300, 100),
-        (900, H - 30, 320, 90),
-        (1300, H - 20, 300, 100),
-        (300, H - 150, 220, 60),
+    for cx, top, w, tone, op in (
+        (470, 395, 44, 0.6, False),
+        (300, 340, 56, 0.7, False),
+        (1190, 370, 62, 0.7, False),
+        (1425, 300, 74, 0.85, False),
+        (70, 260, 82, 0.85, False),
+        (930, 270, 96, 0.95, True),
+        (650, 175, 150, 1.0, False),
     ):
-        cl.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(205, 195, 255, 85))
-    canvas.alpha_composite(clouds.filter(ImageFilter.GaussianBlur(35)))
+        _column(cd, cx, top, w, FLOOR, tone, op)
+    canvas.alpha_composite(cols.filter(ImageFilter.GaussianBlur(1.3)))
+
+    # أرضية لامعة + ضباب أمام قواعد الأعمدة
+    floor = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    fd = ImageDraw.Draw(floor)
+    fd.rectangle((0, FLOOR, W, FLOOR + 14), fill=(112, 96, 176, 150))
+    fd.rectangle((0, FLOOR + 14, W, H), fill=(18, 14, 48, 175))
+    canvas.alpha_composite(floor.filter(ImageFilter.GaussianBlur(2)))
+    fog = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    fgd = ImageDraw.Draw(fog)
+    for cx, cy, rx, ry, a in (
+        (120, 640, 260, 70, 105),
+        (520, 660, 300, 80, 110),
+        (900, 640, 320, 70, 105),
+        (1300, 655, 300, 80, 110),
+        (700, 770, 700, 70, 90),
+        (150, 790, 300, 60, 80),
+        (1250, 790, 360, 60, 80),
+    ):
+        fgd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(140, 120, 200, int(a * 1.35)))
+    canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(30)))
 
     # ---------- صورة الشخصية (مع الشفافية) ----------
     if splash is not None:
@@ -472,24 +637,45 @@ def _render_own_card(avatar, name, weapon, arts, imgs):
         sd.line([(0, y), (500, y)], fill=(12, 8, 38, int(225 * y / 240)))
     canvas.alpha_composite(shade, (0, H - 240))
 
-    # ---------- اللوحات ----------
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    panel = dict(fill=(28, 24, 70, 205), outline=(150, 130, 230, 110), width=2)
-    ld.rounded_rectangle((520, 30, 985, H - 30), radius=22, **panel)
-    ld.rounded_rectangle((1000, 30, 1470, 170), radius=18, **panel)
+    # ---------- لوحات زجاجية ----------
+    outlines = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(outlines)
+    _glass(canvas, od, (520, 30, 985, H - 30), 22)
+    _glass(canvas, od, (1000, 30, 1470, 170), 18)
     for i in range(5):
         y = 190 + i * 122
-        ld.rounded_rectangle((1000, y, 1470, y + 112), radius=18, **panel)
-    canvas.alpha_composite(layer)
+        _glass(canvas, od, (1000, y, 1470, y + 112), 18)
+    canvas.alpha_composite(outlines)
     d = ImageDraw.Draw(canvas)
 
-    # ---------- الاسم + الحقوق ----------
+    # ---------- الاسم ----------
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
     cons = len(avatar.get("talentIdList") or [])
     txt(d, (30, H - 140), name, fit(d, name, 54, 450), WHITE, stroke=2)
     txt(d, (30, H - 75), f"Lv. {lvl}    C{cons}", font(30), GOLD, stroke=2)
-    txt(d, (26, 20), CREDIT, font(30), LILAC, stroke=3)
+
+    # ---------- الحقوق: مربع بأطراف دائرية + أيقونات ----------
+    cf = font(28)
+    tw = int(d.textlength(CREDIT, font=cf))
+    bx0, by0, bh = 22, 16, 52
+    bw = tw + 38
+    box = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bdr = ImageDraw.Draw(box)
+    bdr.rounded_rectangle(
+        (bx0, by0, bx0 + bw, by0 + bh),
+        radius=18,
+        fill=(16, 12, 50, 190),
+        outline=(176, 156, 245, 190),
+        width=2,
+    )
+    canvas.alpha_composite(box)
+    d = ImageDraw.Draw(canvas)
+    txt(d, (bx0 + 19, by0 + bh // 2), CREDIT, cf, LILAC, "lm")
+    ix = bx0 + bw + 12
+    for kind in ("instagram", "telegram", "tiktok"):
+        canvas.alpha_composite(_social_icon(kind, 46), (ix, by0 + (bh - 46) // 2))
+        ix += 46 + 10
+    d = ImageDraw.Draw(canvas)
 
     # ---------- الإحصائيات ----------
     fp = avatar.get("fightPropMap") or {}
@@ -525,7 +711,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs):
         vw = d.textlength(val, font=font(36))
         txt(d, (555, y + 6), lab, fit(d, lab, 27, 395 - vw - 16, 18), LILAC)
         txt(d, (950, y), val, font(36), WHITE, "ra")
-        d.line([(555, y + 52), (950, y + 52)], fill=(120, 105, 200, 120), width=2)
+        d.line([(555, y + 52), (950, y + 52)], fill=(150, 135, 225), width=1)
         y += 68
     total_cv = sum(artifact_cv(a) for a in arts)
     txt(d, (555, H - 112), "Total Crit Value", font(27), GOLD)
