@@ -38,7 +38,11 @@ USER_AGENT = "genshin-build-telegram-bot/1.0"
 
 PROFILE_TTL = 60  # ثواني
 CARDS_TTL = 600  # 10 دقائق
-MAX_CARD_CACHE = 10
+MAX_CARD_CACHE = 20
+
+# أسماء يدوية لشخصيات جديدة ما لقاها البوت: رقم الشخصية -> الاسم
+# مثال: "10000126": "Name"
+EXTRA_NAMES = {}
 
 UID_RE = re.compile(r"^\d{9,10}$")
 ACCOUNT_WORDS = {"حسابي", "حسابى", "حساب", "myaccount"}
@@ -117,7 +121,7 @@ _store = {"chars": None, "loc": None, "pfps": None}
 _store_lock = asyncio.Lock()
 _profile_cache = {}
 _cards_cache = {}
-_uid_locks = {}
+_gen_lock = asyncio.Lock()
 
 
 async def load_store():
@@ -148,6 +152,8 @@ async def load_store():
 
 
 def char_name(avatar_id):
+    if str(avatar_id) in EXTRA_NAMES:
+        return EXTRA_NAMES[str(avatar_id)]
     info = (_store["chars"] or {}).get(str(avatar_id), {})
     h = info.get("NameTextMapHash")
     if h is not None:
@@ -214,49 +220,51 @@ def pil_to_jpeg(img):
     return buf.getvalue()
 
 
-async def generate_cards(uid):
-    """يرجع قاموس: avatarId (نص) -> صورة JPEG بالبايتات"""
+async def generate_card(uid, aid):
+    """يرجع صورة JPEG لشخصية وحدة فقط"""
     from enkacard import encbanner  # يتحمل أول مرة فقط
 
-    async with encbanner.ENC(uid=uid, lang="en") as enc:
+    try:
+        ctx_mgr = encbanner.ENC(uid=uid, lang="en", character_id=str(aid))
+    except TypeError:
+        ctx_mgr = encbanner.ENC(uid=uid, lang="en")
+    async with ctx_mgr as enc:
         result = await enc.creat(template=1)
 
-    cards = {}
-    by_name = {}
-    for item in result.card:
-        img = getattr(item, "card", None)
-        if img is None:
-            continue
-        data = pil_to_jpeg(img)
-        cid = getattr(item, "id", None)
-        if cid is not None:
-            cards[str(cid)] = data
-        name = getattr(item, "name", None)
-        if name:
-            by_name[str(name).lower()] = data
-    for aid in list((_store["chars"] or {}).keys()):
-        if aid not in cards:
-            nm = char_name(aid).lower()
-            if nm in by_name:
-                cards[aid] = by_name[nm]
-    return cards
+    items = [i for i in result.card if getattr(i, "card", None) is not None]
+    chosen = None
+    for item in items:
+        if str(getattr(item, "id", "")) == str(aid):
+            chosen = item
+            break
+    if chosen is None:
+        name = char_name(aid).lower()
+        for item in items:
+            if str(getattr(item, "name", "")).lower() == name:
+                chosen = item
+                break
+    if chosen is None and len(items) == 1:
+        chosen = items[0]
+    if chosen is None:
+        raise RuntimeError("card not found in enkacard result")
+    return pil_to_jpeg(chosen.card)
 
 
-async def get_cards(uid):
-    cached = _cards_cache.get(uid)
+async def get_card(uid, aid):
+    key = (uid, str(aid))
+    cached = _cards_cache.get(key)
     if cached and time.time() - cached[0] < CARDS_TTL:
         return cached[1]
-    lock = _uid_locks.setdefault(uid, asyncio.Lock())
-    async with lock:
-        cached = _cards_cache.get(uid)
+    async with _gen_lock:  # واحد واحد عشان الذاكرة
+        cached = _cards_cache.get(key)
         if cached and time.time() - cached[0] < CARDS_TTL:
             return cached[1]
-        cards = await generate_cards(uid)
-        _cards_cache[uid] = (time.time(), cards)
+        data = await generate_card(uid, aid)
+        _cards_cache[key] = (time.time(), data)
         while len(_cards_cache) > MAX_CARD_CACHE:
             oldest = min(_cards_cache, key=lambda x: _cards_cache[x][0])
             _cards_cache.pop(oldest, None)
-        return cards
+        return data
 
 
 def text_build(data, avatar_id):
@@ -453,21 +461,25 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 return
             name = char_name(aid)
             sent = False
+            new_char = False
             try:
-                cards = await get_cards(uid)
-                img = cards.get(aid)
+                img = await get_card(uid, aid)
                 if img:
                     await ctx.bot.send_photo(chat_id, photo=img, caption=name)
                     sent = True
-            except Exception:
+            except Exception as ex:
                 log.exception("card generation failed")
+                new_char = isinstance(ex, AttributeError)
             if not sent:
                 txt = text_build(data, aid)
                 if txt:
-                    await ctx.bot.send_message(
-                        chat_id,
-                        "ما قدرت أسوي الصورة، هذا ملخص نصي بدالها:\n\n" + txt,
+                    head = (
+                        "هذي الشخصية غالبا جديدة ومكتبة الصور ما دعمتها بعد، "
+                        "هذا ملخص نصي بدالها:"
+                        if new_char
+                        else "ما قدرت أسوي الصورة، هذا ملخص نصي بدالها:"
                     )
+                    await ctx.bot.send_message(chat_id, head + "\n\n" + txt)
                 else:
                     await ctx.bot.send_message(
                         chat_id, "ما لقيت بيانات هذي الشخصية. جرب مرة ثانية."
