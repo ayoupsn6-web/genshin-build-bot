@@ -810,6 +810,10 @@ def _glass2(canvas, outlines, box, radius=20):
     outlines.rounded_rectangle(box, radius=radius, outline=(160, 140, 235, 130), width=2)
 
 
+# مقاس البطاقة النهائي (عرض × ارتفاع)
+CARD_W, CARD_H = 1462, 609
+
+
 def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
     """rank: نص جاهز مثل 'TOP 2%' أو None إذا ما في ترتيب"""
     import random
@@ -817,11 +821,17 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
     from PIL import Image, ImageDraw, ImageFilter
 
     splash, weapon_img, art_imgs = imgs[0], imgs[1], imgs[2:]
-    W, H = 1500, 900
-    PB = H - 30  # أسفل اللوحات
-    STRIP_Y = 360
-    FLOOR = STRIP_Y + 260
+    W, H = CARD_W, CARD_H
+    PB = H - 20  # أسفل اللوحات
+    STRIP_SCALE = 1.3
+    STRIP_Y = 270
+    FLOOR = STRIP_Y + 169
     SHADOW = (12, 9, 40)
+
+    # أعمدة التخطيط
+    SPLASH_W = 400  # عرض صورة الشخصية
+    ST_X0, ST_X1 = 410, 800  # لوحة الإحصائيات
+    RX0, RX1 = 815, 1442  # لوحات السلاح والآرتيفاكتس
 
     def txt(d, xy, s, f, fill=WHITE, anchor="la", stroke=0, shadow=False):
         if shadow:
@@ -869,141 +879,143 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         d.line([(0, y), (W, y)], fill=c + (255,))
 
     rnd = random.Random(7)
-    for _ in range(120):
+    for _ in range(100):
         x, y = rnd.randint(0, W), rnd.randint(0, int(H * 0.5))
         r = rnd.choice([1, 1, 1, 2])
         d.ellipse((x - r, y - r, x + r, y + r), fill=(230, 225, 255, rnd.randint(70, 200)))
 
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse((395, 70, 495, 170), fill=(190, 180, 255, 55))
+    ImageDraw.Draw(glow).ellipse((395, 50, 495, 150), fill=(190, 180, 255, 55))
     canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(28)))
     m = Image.new("L", (220, 220), 0)
     md = ImageDraw.Draw(m)
     md.ellipse((50, 50, 150, 150), fill=255)
     md.ellipse((68, 40, 160, 132), fill=0)
     m = m.rotate(-28, resample=Image.BICUBIC)
-    canvas.paste(Image.new("RGBA", m.size, (226, 220, 250, 255)), (350, 40), m)
+    canvas.paste(Image.new("RGBA", m.size, (226, 220, 250, 255)), (350, 20), m)
 
     # غيوم خلفية
     back = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     bd = ImageDraw.Draw(back)
     for cx, cy, rx, ry, a in (
-        (200, 430, 260, 55, 70),
-        (700, 400, 330, 60, 60),
-        (1150, 440, 300, 60, 70),
-        (1420, 400, 200, 50, 60),
-        (480, 520, 260, 60, 70),
+        (200, 290, 250, 42, 70),
+        (700, 270, 320, 45, 60),
+        (1150, 300, 290, 45, 70),
+        (1400, 270, 190, 38, 60),
+        (480, 350, 250, 45, 70),
     ):
         bd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(110, 92, 176, int(a * 1.5)))
-    canvas.alpha_composite(back.filter(ImageFilter.GaussianBlur(26)))
+    canvas.alpha_composite(back.filter(ImageFilter.GaussianBlur(24)))
 
     # الأعمدة
     cols = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     cd = ImageDraw.Draw(cols)
     for cx, top, w, tone, op in (
-        (470, 395, 44, 0.6, False),
-        (300, 340, 56, 0.7, False),
-        (1190, 370, 62, 0.7, False),
-        (1425, 300, 74, 0.85, False),
-        (70, 260, 82, 0.85, False),
-        (930, 270, 96, 0.95, True),
-        (650, 175, 150, 1.0, False),
+        (460, 285, 34, 0.6, False),
+        (295, 245, 42, 0.7, False),
+        (1160, 265, 46, 0.7, False),
+        (1390, 215, 54, 0.85, False),
+        (70, 190, 60, 0.85, False),
+        (905, 195, 70, 0.95, True),
+        (630, 130, 110, 1.0, False),
     ):
         _column(cd, cx, top, w, FLOOR, tone, op)
-    canvas.alpha_composite(cols.filter(ImageFilter.GaussianBlur(1.3)))
+    canvas.alpha_composite(cols.filter(ImageFilter.GaussianBlur(1.2)))
 
     # أرضية الجسر + المشهد (الجسر والبنت والغيوم) في النص
     floor = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     fd = ImageDraw.Draw(floor)
-    fd.rectangle((0, FLOOR, W, FLOOR + 14), fill=(132, 118, 190, 170))
-    fd.rectangle((0, FLOOR + 14, W, H), fill=(18, 14, 48, 190))
+    fd.rectangle((0, FLOOR, W, FLOOR + 12), fill=(132, 118, 190, 170))
+    fd.rectangle((0, FLOOR + 12, W, H), fill=(18, 14, 48, 190))
     canvas.alpha_composite(floor.filter(ImageFilter.GaussianBlur(2)))
-    scene = _scene_strip(2.0)
+    scene = _scene_strip(STRIP_SCALE)
     if scene is not None:
-        canvas.alpha_composite(scene, (150, STRIP_Y))
+        canvas.alpha_composite(scene, ((W - scene.width) // 2, STRIP_Y))
 
     fog = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     fgd = ImageDraw.Draw(fog)
     for cx, cy, rx, ry, a in (
-        (120, FLOOR - 30, 260, 70, 105),
-        (1350, FLOOR - 20, 300, 80, 105),
-        (700, H - 20, 800, 60, 80),
+        (120, FLOOR - 20, 240, 55, 105),
+        (1350, FLOOR - 15, 280, 65, 105),
+        (700, H - 10, 780, 50, 80),
     ):
         fgd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(140, 120, 200, int(a * 1.2)))
-    canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(30)))
+    canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(28)))
 
     # ---------- صورة الشخصية (السبلاش) ----------
     if splash is not None:
         scale = H / splash.height
         rw = int(splash.width * scale)
         big = splash.resize((rw, H))
-        left = max(0, (rw - 500) // 2)
-        part = big.crop((left, 0, left + 500, H))
+        left = max(0, (rw - SPLASH_W) // 2)
+        part = big.crop((left, 0, left + SPLASH_W, H))
         canvas.alpha_composite(part, (0, 0))
-    shade = Image.new("RGBA", (500, 280))
+    SH = 200
+    shade = Image.new("RGBA", (SPLASH_W, SH))
     sd = ImageDraw.Draw(shade)
-    for y in range(280):
-        sd.line([(0, y), (500, y)], fill=(12, 8, 38, int(235 * (y / 280) ** 1.2)))
-    canvas.alpha_composite(shade, (0, H - 280))
+    for y in range(SH):
+        sd.line([(0, y), (SPLASH_W, y)], fill=(12, 8, 38, int(235 * (y / SH) ** 1.2)))
+    canvas.alpha_composite(shade, (0, H - SH))
 
     # ---------- لوحات زجاجية ----------
-    ART_TOP, ART_H, ART_GAP = 206, 126, 8
+    WP_TOP, WP_BOT = 15, 115
+    ART_TOP, ART_H, ART_GAP = 123, 88, 6
     outlines = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     od = ImageDraw.Draw(outlines)
-    _glass2(canvas, od, (520, 30, 985, PB), 22)
-    _glass2(canvas, od, (1000, 30, 1470, 190), 18)
+    _glass2(canvas, od, (ST_X0, 15, ST_X1, PB), 20)
+    _glass2(canvas, od, (RX0, WP_TOP, RX1, WP_BOT), 16)
     for i in range(5):
         y = ART_TOP + i * (ART_H + ART_GAP)
-        _glass2(canvas, od, (1000, y, 1470, y + ART_H), 18)
+        _glass2(canvas, od, (RX0, y, RX1, y + ART_H), 16)
     canvas.alpha_composite(outlines)
     d = ImageDraw.Draw(canvas)
 
     # ---------- الاسم + الترتيب ----------
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
     cons = len(avatar.get("talentIdList") or [])
-    ny = H - 150
+    ny = H - 112
     if rank:
-        rf = _font(24, "xbold")
+        rf = _font(21, "xbold")
         rw_ = int(d.textlength(rank, font=rf))
         pill = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         pd = ImageDraw.Draw(pill)
         pd.rounded_rectangle(
-            (30, ny - 62, 30 + rw_ + 40, ny - 18),
-            radius=22,
+            (24, ny - 50, 24 + rw_ + 34, ny - 12),
+            radius=19,
             fill=(60, 44, 10, 215),
             outline=(255, 214, 120, 255),
             width=2,
         )
         canvas.alpha_composite(pill)
         d = ImageDraw.Draw(canvas)
-        txt(d, (50, ny - 40), rank, rf, GOLD, "lm")
-    txt(d, (30, ny), name, fit(d, name, 58, 450, 28, "xbold"), WHITE, stroke=2)
-    lf = _font(30, "semi")
-    txt(d, (32, ny + 74), f"Lv. {lvl}", lf, GOLD, stroke=2)
+        txt(d, (41, ny - 31), rank, rf, GOLD, "lm")
+    txt(d, (24, ny), name, fit(d, name, 50, 360, 24, "xbold"), WHITE, stroke=2)
+    lf = _font(26, "semi")
+    txt(d, (26, ny + 62), f"Lv. {lvl}", lf, GOLD, stroke=2)
     lw = d.textlength(f"Lv. {lvl}", font=lf)
-    txt(d, (32 + lw + 26, ny + 74), f"C{cons}", lf, GOLD, stroke=2)
+    txt(d, (26 + lw + 22, ny + 62), f"C{cons}", lf, GOLD, stroke=2)
 
     # ---------- الحقوق ----------
-    cf = _font(28, "semi")
+    cf = _font(24, "semi")
     tw = int(d.textlength(CREDIT, font=cf))
-    bx0, by0, bh = 22, 16, 52
-    bw = tw + 38
+    bx0, by0, bh = 18, 14, 46
+    bw = tw + 34
     box = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     bdr = ImageDraw.Draw(box)
     bdr.rounded_rectangle(
         (bx0, by0, bx0 + bw, by0 + bh),
-        radius=18,
+        radius=16,
         fill=(16, 12, 50, 190),
         outline=(176, 156, 245, 190),
         width=2,
     )
     canvas.alpha_composite(box)
     d = ImageDraw.Draw(canvas)
-    txt(d, (bx0 + 19, by0 + bh // 2), CREDIT, cf, LILAC, "lm")
-    ix = bx0 + bw + 12
+    txt(d, (bx0 + 17, by0 + bh // 2), CREDIT, cf, LILAC, "lm")
+    ix = bx0 + bw + 10
     for kind in ("instagram", "telegram", "tiktok"):
-        canvas.alpha_composite(_social_icon(kind, 46), (ix, by0 + (bh - 46) // 2))
-        ix += 46 + 10
+        canvas.alpha_composite(_social_icon(kind, 40), (ix, by0 + (bh - 40) // 2))
+        ix += 40 + 8
     d = ImageDraw.Draw(canvas)
 
     # ---------- الإحصائيات (أيقونة + اسم + قيمة، مثل Enka) ----------
@@ -1040,64 +1052,67 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
     if fp.get("26", 0) > 0:
         rows.append(("heal", "Healing Bonus", f"{fp['26'] * 100:.1f}%", False, None))
 
-    top, bottom = 52, PB - 120
-    pitch = min(96, (bottom - top) / len(rows))
-    vsize = int(min(40, pitch * 0.44))
-    lsize = int(min(27, pitch * 0.30))
-    isz = int(min(40, pitch * 0.42))
+    SX_ICON = ST_X0 + 20  # بداية الأيقونة
+    SX_VAL = ST_X1 - 20  # نهاية القيمة (يمين)
+    top, bottom = 28, PB - 64
+    pitch = min(64, (bottom - top) / len(rows))
+    vsize = int(min(36, pitch * 0.46))
+    lsize = int(min(24, pitch * 0.32))
+    isz = int(min(36, pitch * 0.46))
     vfont = _font(vsize, "dxbold")
-    sfont = _font(max(14, int(pitch * 0.2)), "medium")
+    sfont = _font(max(13, int(pitch * 0.22)), "medium")
     y = top
     for kind, lab, val, crit, sub in rows:
-        cy = y + pitch / 2 - 4
-        canvas.alpha_composite(stat_icon(kind, isz), (556, int(cy - isz / 2)))
+        cy = y + pitch / 2 - 2
+        canvas.alpha_composite(stat_icon(kind, isz), (SX_ICON, int(cy - isz / 2)))
         d = ImageDraw.Draw(canvas)
         vw = d.textlength(val, font=vfont)
-        vy = cy - (9 if sub else 0)
-        txt(d, (950, vy), val, vfont, GOLD if crit else WHITE, "rm", shadow=True)
-        lx = 556 + isz + 14
-        txt(d, (lx, vy), lab, fit(d, lab, lsize, 950 - vw - 16 - lx, 16, "medium"), LILAC, "lm")
+        vy = cy - (7 if sub else 0)
+        txt(d, (SX_VAL, vy), val, vfont, GOLD if crit else WHITE, "rm", shadow=True)
+        lx = SX_ICON + isz + 12
+        txt(d, (lx, vy), lab, fit(d, lab, lsize, SX_VAL - vw - 14 - lx, 14, "medium"), LILAC, "lm")
         if sub:
-            sy = cy + vsize * 0.5 + 5
-            txt(d, (950, sy), sub[1], sfont, (120, 230, 150), "rm")
-            bx = 950 - d.textlength(sub[1], font=sfont) - 8
+            sy = cy + vsize * 0.5 + 4
+            txt(d, (SX_VAL, sy), sub[1], sfont, (120, 230, 150), "rm")
+            bx = SX_VAL - d.textlength(sub[1], font=sfont) - 8
             txt(d, (bx, sy), sub[0], sfont, LILAC, "rm")
-        ly = int(y + pitch - 4)
-        d.line([(556, ly), (950, ly)], fill=(130, 118, 205), width=1)
+        ly = int(y + pitch - 2)
+        d.line([(SX_ICON, ly), (SX_VAL, ly)], fill=(130, 118, 205), width=1)
         y += pitch
     total_cv = sum(artifact_cv(a) for a in arts)
-    txt(d, (556, PB - 58), "Total Crit Value", _font(26, "semi"), GOLD, "lm")
-    txt(d, (950, PB - 58), f"{total_cv:.1f}", _font(46, "dxbold"), GOLD, "rm", shadow=True)
+    txt(d, (SX_ICON, PB - 30), "Total Crit Value", _font(22, "semi"), GOLD, "lm")
+    txt(d, (SX_VAL, PB - 30), f"{total_cv:.1f}", _font(38, "dxbold"), GOLD, "rm", shadow=True)
 
     # ---------- السلاح ----------
     if weapon:
         flat = weapon.get("flat") or {}
         if weapon_img is not None:
-            wi = weapon_img.resize((128, 128))
-            canvas.paste(wi, (1010, 46), wi)
+            wi = weapon_img.resize((84, 84))
+            canvas.paste(wi, (RX0 + 8, WP_TOP + 8), wi)
         wname = weapon_name(weapon)
         wlvl = (weapon.get("weapon") or {}).get("level", "?")
         aff = list(((weapon.get("weapon") or {}).get("affixMap") or {}).values())
         ref = f"R{aff[0] + 1}" if aff else ""
-        txt(d, (1156, 46), wname, fit(d, wname, 30, 305, 18, "xbold"), WHITE)
-        txt(d, (1156, 88), f"Lv. {wlvl}   {ref}", _font(24, "semi"), GOLD)
-        px = 1156
-        pf = _font(23, "bold")
+        wx = RX0 + 108
+        txt(d, (wx, WP_TOP + 9), wname, fit(d, wname, 28, RX1 - 14 - wx, 16, "xbold"), WHITE)
+        txt(d, (wx, WP_TOP + 44), f"Lv. {wlvl}   {ref}", _font(21, "semi"), GOLD)
+        px = wx
+        pf = _font(20, "bold")
         for st in (flat.get("weaponStats") or [])[:2]:
             pid = st.get("appendPropId", "")
             _, pv = stat_text(pid, st.get("statValue", 0))
-            pw = int(36 + d.textlength(pv, font=pf) + 14)
+            pw = int(32 + d.textlength(pv, font=pf) + 12)
             layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             ImageDraw.Draw(layer).rounded_rectangle(
-                (px, 128, px + pw, 164), radius=10, fill=(255, 255, 255, 30)
+                (px, WP_TOP + 67, px + pw, WP_TOP + 95), radius=9, fill=(255, 255, 255, 30)
             )
             canvas.alpha_composite(layer)
-            canvas.alpha_composite(stat_icon(_STAT_KIND.get(pid, "atk"), 26), (px + 6, 133))
+            canvas.alpha_composite(stat_icon(_STAT_KIND.get(pid, "atk"), 22), (px + 5, WP_TOP + 70))
             d = ImageDraw.Draw(canvas)
-            txt(d, (px + 36, 146), pv, pf, WHITE, "lm")
+            txt(d, (px + 32, WP_TOP + 82), pv, pf, WHITE, "lm")
             px += pw + 10
     else:
-        txt(d, (1030, 100), "No weapon data", _font(26, "medium"), LILAC)
+        txt(d, (RX0 + 24, 55), "No weapon data", _font(24, "medium"), LILAC)
 
     # ---------- الآرتيفاكتس (أيقونات بدون كلام) ----------
     for i in range(min(5, len(arts))):
@@ -1106,28 +1121,29 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         flat = it.get("flat") or {}
         img = art_imgs[i] if i < len(art_imgs) else None
         if img is not None:
-            ai = img.resize((108, 108))
-            canvas.paste(ai, (1004, y + 4), ai)
+            ai = img.resize((80, 80))
+            canvas.paste(ai, (RX0 + 6, y + 4), ai)
         lv = max((it.get("reliquary") or {}).get("level", 1) - 1, 0)
         d = ImageDraw.Draw(canvas)
-        txt(d, (1058, y + 104), f"+{lv}", _font(20, "bold"), GOLD, "ma", stroke=2)
+        txt(d, (RX0 + 46, y + 66), f"+{lv}", _font(18, "bold"), GOLD, "ma", stroke=2)
         main = flat.get("reliquaryMainstat") or {}
         mpid = main.get("mainPropId", "")
         _, mv = stat_text(mpid, main.get("statValue", 0))
-        canvas.alpha_composite(stat_icon(_STAT_KIND.get(mpid, "atk"), 30), (1124, y + 12))
+        mx = RX0 + 98
+        canvas.alpha_composite(stat_icon(_STAT_KIND.get(mpid, "atk"), 26), (mx, y + 8))
         d = ImageDraw.Draw(canvas)
-        txt(d, (1124, y + 74), mv, fit(d, mv, 38, 120, 20, "dxbold"), WHITE, "lm", shadow=True)
-        txt(d, (1124, y + 106), f"CV {artifact_cv(it):.1f}", _font(20, "semi"), GOLD, "lm")
+        txt(d, (mx, y + 46), mv, fit(d, mv, 32, 110, 18, "dxbold"), WHITE, "lm", shadow=True)
+        txt(d, (mx, y + 72), f"CV {artifact_cv(it):.1f}", _font(18, "semi"), GOLD, "lm")
         for j, s in enumerate((flat.get("reliquarySubstats") or [])[:4]):
             pid = s.get("appendPropId", "")
             _, sv = stat_text(pid, s.get("statValue", 0))
-            cx0 = 1254 + (j % 2) * 108
-            cy0 = y + 38 + (j // 2) * 52
-            canvas.alpha_composite(stat_icon(_STAT_KIND.get(pid, "atk"), 26), (cx0, cy0 - 13))
+            cx0 = RX0 + 232 + (j % 2) * 195
+            cy0 = y + 26 + (j // 2) * 38
+            canvas.alpha_composite(stat_icon(_STAT_KIND.get(pid, "atk"), 24), (cx0, cy0 - 12))
             d = ImageDraw.Draw(canvas)
             colr = GOLD if pid in CRIT_PROPS else WHITE
             sv = "+" + sv
-            txt(d, (cx0 + 31, cy0), sv, fit(d, sv, 22, 72, 13, "bold"), colr, "lm")
+            txt(d, (cx0 + 30, cy0), sv, fit(d, sv, 24, 135, 14, "bold"), colr, "lm")
 
     return pil_to_jpeg(canvas)
 
