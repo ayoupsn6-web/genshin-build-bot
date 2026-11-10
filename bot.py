@@ -31,6 +31,13 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 USE_PG = bool(DATABASE_URL)
 PH = "%s" if USE_PG else "?"
 
+# آيديات الأدمن (تلجرام) مفصولة بفاصلة، مثال: 123456789,987654321
+ADMIN_IDS = {
+    int(x)
+    for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",")
+    if x.isdigit()
+}
+
 ENKA_URL = "https://enka.network/api/uid/{uid}"
 ENKA_UI = "https://enka.network/ui/{icon}.png"
 STORE_BASE = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/"
@@ -43,22 +50,21 @@ CARDS_TTL = 600  # 10 دقائق
 MAX_CARD_CACHE = 20
 STORE_TTL = 3600  # تحديث بيانات الأسماء كل ساعة
 
-# أسماء يدوية لشخصيات جديدة ما لقاها البوت: رقم الشخصية -> الاسم
-# مثال: "10000126": "Name"
+# أسماء يدوية ثابتة في الكود (اختياري). الأفضل تستخدم /setname من تلجرام.
 EXTRA_NAMES = {}
 # أسماء يدوية لأسلحة جديدة: رقم السلاح -> الاسم
 EXTRA_WEAPONS = {}
-# أيقونات يدوية لشخصيات جديدة: رقم الشخصية -> اسم الأيقونة
-# مثال: "10000xxx": "UI_AvatarIcon_Varesa"
-EXTRA_ICONS = {}
 _last_force = [0.0]
+
+# تعديلات الأدمن: رقم الشخصية -> {"name": ..., "splash": bytes}
+_custom = {}
 
 UID_RE = re.compile(r"^\d{9,10}$")
 ACCOUNT_WORDS = {"حسابي", "حسابى", "حساب", "myaccount"}
 
 
 # ----------------------------------------------------------------------
-# قاعدة البيانات (ربط UID بحساب تلجرام)
+# قاعدة البيانات (ربط UID بحساب تلجرام + تعديلات الشخصيات)
 # ----------------------------------------------------------------------
 def _connect():
     if USE_PG:
@@ -88,6 +94,47 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS bindings ("
         "user_id BIGINT PRIMARY KEY, uid TEXT NOT NULL)"
     )
+    blob = "BYTEA" if USE_PG else "BLOB"
+    db_run(
+        "CREATE TABLE IF NOT EXISTS custom_chars ("
+        f"avatar_id TEXT PRIMARY KEY, name TEXT, splash {blob})"
+    )
+    load_custom()
+
+
+def load_custom():
+    """يحمّل كل التعديلات من القاعدة للذاكرة (يُستدعى عند التشغيل)"""
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT avatar_id, name, splash FROM custom_chars")
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    _custom.clear()
+    for aid, name, sp in rows:
+        _custom[aid] = {"name": name, "splash": bytes(sp) if sp else None}
+
+
+def save_custom(aid, name=None, splash=None):
+    """يحفظ الاسم و/أو السبلاش. اللي ما تمرره يبقى على حاله."""
+    cur = dict(_custom.get(aid) or {"name": None, "splash": None})
+    if name is not None:
+        cur["name"] = name
+    if splash is not None:
+        cur["splash"] = splash
+    db_run(
+        f"INSERT INTO custom_chars (avatar_id, name, splash) VALUES ({PH}, {PH}, {PH}) "
+        "ON CONFLICT (avatar_id) DO UPDATE SET "
+        "name = excluded.name, splash = excluded.splash",
+        (aid, cur["name"], cur["splash"]),
+    )
+    _custom[aid] = cur
+
+
+def delete_custom(aid):
+    db_run(f"DELETE FROM custom_chars WHERE avatar_id = {PH}", (aid,))
+    _custom.pop(aid, None)
 
 
 def get_uid(user_id):
@@ -208,11 +255,6 @@ async def load_store(force=False):
                 chars[str(aid)]["SideIconName"] = (
                     "UI_AvatarIcon_Side_" + icon[len("UI_AvatarIcon_"):]
                 )
-        for aid, icon in EXTRA_ICONS.items():
-            if icon.startswith("UI_AvatarIcon_"):
-                chars.setdefault(str(aid), {})["SideIconName"] = (
-                    "UI_AvatarIcon_Side_" + icon[len("UI_AvatarIcon_"):]
-                )
         _store.update(
             chars=chars,
             loc=loc,
@@ -225,13 +267,20 @@ async def load_store(force=False):
 
 def char_name(avatar_id):
     k = str(avatar_id)
+    # 1) تعديل الأدمن له الأولوية
+    c = _custom.get(k)
+    if c and c.get("name"):
+        return c["name"]
+    # 2) الأسماء اليدوية الثابتة في الكود
     if k in EXTRA_NAMES:
         return EXTRA_NAMES[k]
+    # 3) بيانات Enka
     h = ((_store["chars"] or {}).get(k) or {}).get("NameTextMapHash")
     if h is not None:
         n = (_store["loc"] or {}).get(str(h))
         if n:
             return n
+    # 4) yatta
     n = (_store["names"] or {}).get(k)
     if n:
         return n
@@ -547,22 +596,7 @@ def _column(cd, cx, top, w, floor, tone=1.0, open_cap=False):
     )
 
 
-def _glass(canvas, outlines, box, radius=20):
-    """لوحة زجاجية: تطمس اللي وراها وتغمّقه شوي، فتبان الأعمدة والغيوم وراها"""
-    from PIL import Image, ImageDraw, ImageFilter
-
-    x0, y0, x1, y1 = box
-    region = canvas.crop(box).filter(ImageFilter.GaussianBlur(2.5))
-    region = Image.alpha_composite(region, Image.new("RGBA", region.size, (16, 12, 50, 105)))
-    mask = Image.new("L", region.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), radius=radius, fill=255)
-    canvas.paste(region, (x0, y0), mask)
-    outlines.rounded_rectangle(
-        box, radius=radius, outline=(160, 140, 235, 120), width=2
-    )
-
-
-# ---------- تصميم البطاقة الجديد ----------
+# ---------- تصميم البطاقة ----------
 
 _HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
 _FONT_DIR = os.path.join(_HERE, "fonts")
@@ -631,7 +665,7 @@ def _scene_strip(scale=2.0):
 
 
 def _glass2(canvas, outlines, box, radius=20):
-    """لوحة زجاجية أخف: تطمس وتغمّق شوي، فتبان البنت والأعمدة من ورا"""
+    """لوحة زجاجية خفيفة: تطمس وتغمّق شوي، فتبان البنت والأعمدة من ورا"""
     from PIL import Image, ImageDraw, ImageFilter
 
     x0, y0, x1, y1 = box
@@ -765,20 +799,21 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         fgd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(140, 120, 200, int(a * 1.2)))
     canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(30)))
 
-    # ---------- صورة الشخصية ----------
+    # ---------- صورة الشخصية (السبلاش) ----------
     if splash is not None:
         scale = H / splash.height
         rw = int(splash.width * scale)
         big = splash.resize((rw, H))
         left = max(0, (rw - 500) // 2)
-        canvas.alpha_composite(big.crop((left, 0, left + 500, H)), (0, 0))
+        part = big.crop((left, 0, left + 500, H))
+        canvas.alpha_composite(part, (0, 0))
     shade = Image.new("RGBA", (500, 280))
     sd = ImageDraw.Draw(shade)
     for y in range(280):
         sd.line([(0, y), (500, y)], fill=(12, 8, 38, int(235 * (y / 280) ** 1.2)))
     canvas.alpha_composite(shade, (0, H - 280))
 
-    # ---------- لوحات زجاجية (كبيرة تملأ الطول) ----------
+    # ---------- لوحات زجاجية ----------
     ART_TOP, ART_H, ART_GAP = 206, 126, 8
     outlines = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     od = ImageDraw.Draw(outlines)
@@ -838,7 +873,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         ix += 46 + 10
     d = ImageDraw.Draw(canvas)
 
-    # ---------- الإحصائيات (تتوزع على كامل طول اللوحة) ----------
+    # ---------- الإحصائيات ----------
     fp = avatar.get("fightPropMap") or {}
     rows = [
         ("HP", f"{fp.get('2000', 0):.0f}", False),
@@ -988,14 +1023,26 @@ async def _generate_own(uid, aid):
             break
     if avatar is None:
         raise RuntimeError("character details are not public")
+
+    # سبلاش مخصص من الأدمن؟ إذا موجود ما نحمّل سبلاش من Enka
+    custom_splash = (_custom.get(str(aid)) or {}).get("splash")
     side = ((_store["chars"] or {}).get(str(aid)) or {}).get("SideIconName")
-    splash_icon = (
-        side.replace("UI_AvatarIcon_Side_", "UI_Gacha_AvatarImg_") if side else None
-    )
+    if custom_splash:
+        splash_icon = None
+    elif side:
+        splash_icon = side.replace("UI_AvatarIcon_Side_", "UI_Gacha_AvatarImg_")
+    else:
+        splash_icon = None
+
     weapon, arts = split_equipment(avatar)
     icons = [splash_icon, (weapon or {}).get("flat", {}).get("icon")]
     icons += [(x.get("flat") or {}).get("icon") for x in arts]
     imgs, rank = await asyncio.gather(_fetch_icons(icons), fetch_rank(uid, aid))
+    imgs = list(imgs)
+    if custom_splash:
+        from PIL import Image
+
+        imgs[0] = Image.open(io.BytesIO(custom_splash)).convert("RGBA")
     return await asyncio.to_thread(
         _render_own_card, avatar, char_name(aid), weapon, arts, imgs, rank
     )
@@ -1036,41 +1083,6 @@ async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "3) اضغط على الشخصية عشان تجيك صورة البيلد.\n\n"
         "مهم: في اللعبة فعّل إظهار تفاصيل الشخصيات في البروفايل."
     )
-
-
-async def cmd_debug(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = await asyncio.to_thread(get_uid, upd.effective_user.id)
-    if not uid:
-        await upd.message.reply_text("اربط الـ UID أول.")
-        return
-    try:
-        await load_store(force=True)
-        await load_store()
-        data = await fetch_player(uid)
-    except Exception as e:
-        await upd.message.reply_text(f"فشل الجلب: {e!r}")
-        return
-    age = int(time.time() - _store["ts"])
-    lines = [
-        f"store: chars={len(_store['chars'] or {})} names={len(_store['names'])} "
-        f"weapons={len(_store['weapons'])} age={age}s"
-    ]
-    p = data.get("playerInfo") or {}
-    detailed = {str(a.get("avatarId")) for a in data.get("avatarInfoList") or []}
-    for a in p.get("showAvatarInfoList") or []:
-        aid = str(a.get("avatarId"))
-        info = (_store["chars"] or {}).get(aid)
-        side = (info or {}).get("SideIconName")
-        lines.append(
-            f"{aid} | {char_name(aid)} | "
-            f"enka={'Y' if info else 'N'} yatta={'Y' if aid in _store['names'] else 'N'} "
-            f"icon={side or 'MISSING'} details={'Y' if aid in detailed else 'N'}"
-        )
-    for a in data.get("avatarInfoList") or []:
-        w, _ = split_equipment(a)
-        if w:
-            lines.append(f"weapon {w.get('itemId')} | {weapon_name(w)}")
-    await upd.message.reply_text("\n".join(lines)[:4000])
 
 
 async def send_account(message, uid):
@@ -1245,16 +1257,15 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 return
             name = char_name(aid)
             sent = False
-            new_char = False
             try:
                 img = await get_card(uid, aid)
                 if img:
                     await ctx.bot.send_photo(chat_id, photo=img, caption=name)
                     sent = True
-            except Exception as ex:
+            except Exception:
                 log.exception("card generation failed")
-                new_char = False
             if not sent:
+                new_char = char_name(aid).startswith("Character ")
                 txt = text_build(data, aid)
                 if txt:
                     head = (
@@ -1281,6 +1292,121 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     await q.answer()
+
+
+# ----------------------------------------------------------------------
+# أوامر الأدمن (تعديل الأسماء والسبلاش من تلجرام)
+# ----------------------------------------------------------------------
+def _is_admin(upd):
+    return bool(upd.effective_user and upd.effective_user.id in ADMIN_IDS)
+
+
+async def cmd_myid(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """يعرض آيدي تلجرامك عشان تحطه في ADMIN_IDS"""
+    await upd.message.reply_text(f"آيديك: {upd.effective_user.id}")
+
+
+HELP_USER = (
+    "📖 طريقة الاستخدام\n\n"
+    "• أرسل الـ UID (أرقام فقط) وأربطه.\n"
+    "• اكتب  حسابي  أو  /myaccount  لعرض البروفايل.\n"
+    "• اضغط على شخصية لتجيك صورة البيلد.\n"
+    "• زر 🔄 تغيير الـ UID يغير الحساب المربوط.\n\n"
+    "مهم: فعّل في اللعبة إظهار تفاصيل الشخصيات."
+)
+
+HELP_ADMIN = (
+    "\n\n━━━━━━━━━━\n"
+    "🛠 أوامر الأدمن\n\n"
+    "▫️ /setname رقم الاسم\n"
+    "يغير اسم الشخصية. مثال:\n"
+    "/setname 10000136 Columbina\n"
+    "الرقم تلقاه في الزر (Character 10000136).\n\n"
+    "▫️ /setsplash رقم\n"
+    "يحط صورة الشخصية. أرسل الصورة (يفضل كـ ملف) "
+    "واكتب في الكابشن:\n"
+    "/setsplash 10000136\n"
+    "نصيحة: صورة عريضة والشخصية في النص، وPNG شفاف أحسن.\n\n"
+    "▫️ /chars\n"
+    "يعرض الشخصيات المعدلة وهل لها اسم/سبلاش.\n\n"
+    "▫️ /delchar رقم\n"
+    "يحذف تعديلات الشخصية (الاسم والسبلاش).\n\n"
+    "▫️ /myid\n"
+    "يعرض آيديك (تحطه في ADMIN_IDS).\n\n"
+    "💡 التعديلات تتحفظ في القاعدة وتشتغل فوراً. "
+    "إذا استخدمت SQLite على Render المجاني ممكن تضيع مع إعادة النشر، "
+    "فالأفضل PostgreSQL."
+)
+
+
+async def cmd_help(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text = HELP_USER + (HELP_ADMIN if _is_admin(upd) else "")
+    await upd.message.reply_text(text)
+
+
+async def cmd_setname(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    if len(ctx.args) < 2 or not ctx.args[0].isdigit():
+        await upd.message.reply_text("الاستخدام:\n/setname 10000136 الاسم")
+        return
+    aid, name = ctx.args[0], " ".join(ctx.args[1:])
+    await asyncio.to_thread(save_custom, aid, name)
+    _cards_cache.clear()
+    await upd.message.reply_text(f"تم: {aid} = {name} ✅")
+
+
+async def cmd_delchar(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    if not ctx.args or not ctx.args[0].isdigit():
+        await upd.message.reply_text("الاستخدام:\n/delchar 10000136")
+        return
+    await asyncio.to_thread(delete_custom, ctx.args[0])
+    _cards_cache.clear()
+    await upd.message.reply_text("تم الحذف ✅")
+
+
+async def cmd_chars(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    if not _custom:
+        await upd.message.reply_text("ما في شخصيات معدلة.")
+        return
+    lines = [
+        f"{a}: {c.get('name') or '—'} | سبلاش: {'✅' if c.get('splash') else '❌'}"
+        for a, c in _custom.items()
+    ]
+    await upd.message.reply_text("\n".join(lines))
+
+
+async def on_splash(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """صورة (أو ملف صورة) والكابشن:  /setsplash 10000136"""
+    if not _is_admin(upd):
+        return
+    m = upd.message
+    parts = (m.caption or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await m.reply_text("الكابشن لازم يكون:\n/setsplash 10000136")
+        return
+    aid = parts[1]
+    try:
+        from PIL import Image
+
+        src = m.document or m.photo[-1]
+        f = await src.get_file()
+        raw = bytes(await f.download_as_bytearray())
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        if max(img.size) > 2400:
+            img.thumbnail((2400, 2400))
+        buf = io.BytesIO()
+        img.save(buf, "PNG", optimize=True)
+        await asyncio.to_thread(save_custom, aid, None, buf.getvalue())
+        _cards_cache.clear()
+        await m.reply_text(f"تم حفظ السبلاش لـ {aid} ✅")
+    except Exception:
+        log.exception("setsplash failed")
+        await m.reply_text("ما قدرت أقرأ الصورة. جرب ترسلها كملف.")
 
 
 async def on_error(upd, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1316,11 +1442,24 @@ def main():
     init_db()
     if os.getenv("PORT"):
         threading.Thread(target=run_health_server, daemon=True).start()
+    if not ADMIN_IDS:
+        log.warning("ADMIN_IDS فاضي: أوامر التعديل ما راح تشتغل")
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myaccount", handle_account))
-    app.add_handler(CommandHandler("debug", cmd_debug))
+    app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("setname", cmd_setname))
+    app.add_handler(CommandHandler("delchar", cmd_delchar))
+    app.add_handler(CommandHandler("chars", cmd_chars))
+    app.add_handler(
+        MessageHandler(
+            (filters.PHOTO | filters.Document.IMAGE)
+            & filters.CaptionRegex(r"^/setsplash\s+\d+"),
+            on_splash,
+        )
+    )
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
