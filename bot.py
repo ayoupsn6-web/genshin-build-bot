@@ -1,6 +1,7 @@
 import asyncio
 import io
 import logging
+import math
 import os
 import re
 import threading
@@ -596,6 +597,138 @@ def _column(cd, cx, top, w, floor, tone=1.0, open_cap=False):
     )
 
 
+
+# ---------- أيقونات الإحصائيات (مرسومة بالكود، بدون كلام) ----------
+_STAT_KIND = {
+    "FIGHT_PROP_HP": "hp",
+    "FIGHT_PROP_HP_PERCENT": "hp",
+    "FIGHT_PROP_ATTACK": "atk",
+    "FIGHT_PROP_ATTACK_PERCENT": "atk",
+    "FIGHT_PROP_BASE_ATTACK": "atk",
+    "FIGHT_PROP_DEFENSE": "def",
+    "FIGHT_PROP_DEFENSE_PERCENT": "def",
+    "FIGHT_PROP_ELEMENT_MASTERY": "em",
+    "FIGHT_PROP_CRITICAL": "cr",
+    "FIGHT_PROP_CRITICAL_HURT": "cd",
+    "FIGHT_PROP_CHARGE_EFFICIENCY": "er",
+    "FIGHT_PROP_HEAL_ADD": "heal",
+    "FIGHT_PROP_FIRE_ADD_HURT": "pyro",
+    "FIGHT_PROP_WATER_ADD_HURT": "hydro",
+    "FIGHT_PROP_WIND_ADD_HURT": "anemo",
+    "FIGHT_PROP_ELEC_ADD_HURT": "electro",
+    "FIGHT_PROP_ICE_ADD_HURT": "cryo",
+    "FIGHT_PROP_ROCK_ADD_HURT": "geo",
+    "FIGHT_PROP_GRASS_ADD_HURT": "dendro",
+    "FIGHT_PROP_PHYSICAL_ADD_HURT": "phys",
+}
+_KIND_COLOR = {
+    "cr": GOLD,
+    "cd": GOLD,
+    "pyro": (255, 125, 70),
+    "hydro": (80, 175, 255),
+    "anemo": (115, 235, 195),
+    "electro": (205, 140, 255),
+    "cryo": (160, 228, 255),
+    "geo": (255, 205, 80),
+    "dendro": (160, 235, 95),
+    "phys": (225, 225, 235),
+    "heal": (130, 235, 150),
+}
+_STAT_ICON_CACHE = {}
+
+
+def stat_icon(kind, size=30):
+    """أيقونة ستات صغيرة (HP / ATK / DEF / EM / Crit / ER / عناصر...)"""
+    key = (kind, size)
+    if key in _STAT_ICON_CACHE:
+        return _STAT_ICON_CACHE[key]
+    from PIL import Image, ImageDraw
+
+    S = 4
+    N = 100 * S
+    im = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    base = _KIND_COLOR.get(kind, LILAC)
+    col = base + (255,)
+    dim = tuple(int(c * 0.62) for c in base) + (255,)
+
+    def P(pts):
+        return [(x * S, y * S) for x, y in pts]
+
+    def L(pts, w):
+        d.line(P(pts), fill=col, width=int(w * S), joint="curve")
+
+    star = [(50, 4), (61, 39), (96, 50), (61, 61), (50, 96), (39, 61), (4, 50), (39, 39)]
+
+    if kind in ("hp", "hydro"):
+        d.ellipse(P([(22, 36), (78, 92)]), fill=col)
+        d.polygon(P([(50, 6), (24, 56), (76, 56)]), fill=col)
+    elif kind == "atk":
+        L([(44, 50), (82, 12)], 13)
+        L([(30, 36), (58, 64)], 8)
+        L([(44, 50), (24, 70)], 8)
+        d.ellipse(P([(14, 64), (28, 78)]), fill=col)
+    elif kind == "def":
+        pts = [(50, 6), (84, 18), (84, 52), (50, 94), (16, 52), (16, 18)]
+        d.polygon(P(pts), fill=col)
+        d.polygon(P([(50, 6), (84, 18), (84, 52), (50, 94)]), fill=dim)
+    elif kind == "em":
+        for cx, cy in ((50, 28), (28, 64), (72, 64)):
+            d.ellipse(P([(cx - 20, cy - 20), (cx + 20, cy + 20)]), fill=col)
+        d.ellipse(P([(40, 42), (60, 62)]), fill=col)
+    elif kind == "cr":
+        L(star + [star[0]], 8)
+        d.ellipse(P([(43, 43), (57, 57)]), fill=col)
+    elif kind == "cd":
+        d.polygon(P(star), fill=col)
+    elif kind == "er":
+        d.arc(P([(16, 16), (84, 84)]), -40, 250, fill=col, width=int(9 * S))
+        t = math.radians(250)
+        px, py = 50 + 34 * math.cos(t), 50 + 34 * math.sin(t)
+        tx, ty = -math.sin(t), math.cos(t)
+        nx, ny = math.cos(t), math.sin(t)
+        d.polygon(
+            P([(px + tx * 20, py + ty * 20), (px + nx * 15, py + ny * 15), (px - nx * 15, py - ny * 15)]),
+            fill=col,
+        )
+    elif kind == "heal":
+        L([(50, 16), (50, 84)], 20)
+        L([(16, 50), (84, 50)], 20)
+    elif kind == "pyro":
+        d.polygon(
+            P([(52, 6), (70, 32), (82, 56), (74, 82), (50, 94), (26, 82), (18, 56), (32, 38), (40, 54), (46, 30)]),
+            fill=col,
+        )
+    elif kind == "anemo":
+        d.arc(P([(14, 14), (86, 86)]), 170, 20, fill=col, width=int(8 * S))
+        d.arc(P([(30, 30), (70, 70)]), 330, 200, fill=col, width=int(8 * S))
+        d.ellipse(P([(44, 44), (56, 56)]), fill=col)
+    elif kind == "electro":
+        d.polygon(P([(58, 4), (22, 56), (46, 56), (38, 96), (80, 38), (55, 38)]), fill=col)
+    elif kind == "cryo":
+        for ang in (0, 60, 120):
+            a = math.radians(ang)
+            dx, dy = 44 * math.cos(a), 44 * math.sin(a)
+            L([(50 - dx, 50 - dy), (50 + dx, 50 + dy)], 8)
+        d.ellipse(P([(40, 40), (60, 60)]), fill=col)
+    elif kind == "geo":
+        d.polygon(P([(50, 6), (84, 50), (50, 94), (16, 50)]), fill=col)
+        d.polygon(P([(50, 6), (84, 50), (50, 94)]), fill=dim)
+    elif kind == "dendro":
+        d.polygon(P([(18, 84), (20, 46), (42, 20), (84, 10), (88, 50), (64, 80), (34, 90)]), fill=col)
+        d.line(P([(24, 80), (70, 30)]), fill=dim, width=int(6 * S))
+    elif kind == "phys":
+        hexp = [(50 + 42 * math.cos(math.radians(30 + 60 * k)), 50 + 42 * math.sin(math.radians(30 + 60 * k))) for k in range(6)]
+        inner = [(50 + 22 * math.cos(math.radians(30 + 60 * k)), 50 + 22 * math.sin(math.radians(30 + 60 * k))) for k in range(6)]
+        d.polygon(P(hexp), fill=col)
+        d.polygon(P(inner), fill=(0, 0, 0, 0))
+    else:
+        d.ellipse(P([(20, 20), (80, 80)]), fill=col)
+    out = im.resize((size, size), Image.LANCZOS)
+    _STAT_ICON_CACHE[key] = out
+    return out
+
+
 # ---------- تصميم البطاقة ----------
 
 _HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
@@ -873,52 +1006,68 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         ix += 46 + 10
     d = ImageDraw.Draw(canvas)
 
-    # ---------- الإحصائيات ----------
+    # ---------- الإحصائيات (أيقونة + اسم + قيمة، مثل Enka) ----------
     fp = avatar.get("fightPropMap") or {}
-    rows = [
-        ("HP", f"{fp.get('2000', 0):.0f}", False),
-        ("ATK", f"{fp.get('2001', 0):.0f}", False),
-        ("DEF", f"{fp.get('2002', 0):.0f}", False),
-        ("Elemental Mastery", f"{fp.get('28', 0):.0f}", False),
-        ("Crit Rate", f"{fp.get('20', 0) * 100:.1f}%", True),
-        ("Crit DMG", f"{fp.get('22', 0) * 100:.1f}%", True),
-        ("Energy Recharge", f"{fp.get('23', 0) * 100:.1f}%", False),
-    ]
+    rows = []
+    for tk, bk, kind, lab in (
+        ("2000", "1", "hp", "HP"),
+        ("2001", "4", "atk", "ATK"),
+        ("2002", "7", "def", "DEF"),
+    ):
+        total, basev = fp.get(tk, 0), fp.get(bk, 0)
+        sub = (f"{basev:,.0f}", f"+{max(total - basev, 0):,.0f}") if basev else None
+        rows.append((kind, lab, f"{total:,.0f}", False, sub))
+    rows.append(("em", "Elemental Mastery", f"{fp.get('28', 0):.0f}", False, None))
+    rows.append(("cr", "Crit Rate", f"{fp.get('20', 0) * 100:.1f}%", True, None))
+    rows.append(("cd", "Crit DMG", f"{fp.get('22', 0) * 100:.1f}%", True, None))
+    rows.append(("er", "Energy Recharge", f"{fp.get('23', 0) * 100:.1f}%", False, None))
     best = None
-    for key, lab in (
-        ("30", "Physical DMG"),
-        ("40", "Pyro DMG"),
-        ("41", "Electro DMG"),
-        ("42", "Hydro DMG"),
-        ("43", "Dendro DMG"),
-        ("44", "Anemo DMG"),
-        ("45", "Geo DMG"),
-        ("46", "Cryo DMG"),
+    for key, kind, lab in (
+        ("30", "phys", "Physical DMG"),
+        ("40", "pyro", "Pyro DMG"),
+        ("41", "electro", "Electro DMG"),
+        ("42", "hydro", "Hydro DMG"),
+        ("43", "dendro", "Dendro DMG"),
+        ("44", "anemo", "Anemo DMG"),
+        ("45", "geo", "Geo DMG"),
+        ("46", "cryo", "Cryo DMG"),
     ):
         v = fp.get(key, 0)
-        if v > 0 and (best is None or v > best[1]):
-            best = (lab, v)
+        if v > 0 and (best is None or v > best[0]):
+            best = (v, kind, lab)
     if best:
-        rows.append((best[0], f"{best[1] * 100:.1f}%", False))
+        rows.append((best[1], best[2], f"{best[0] * 100:.1f}%", False, None))
     if fp.get("26", 0) > 0:
-        rows.append(("Healing Bonus", f"{fp['26'] * 100:.1f}%", False))
-    top, bottom = 52, PB - 130
-    pitch = min(104, (bottom - top) / len(rows))
-    vsize = int(min(52, pitch * 0.52))
-    lsize = int(min(31, pitch * 0.34))
+        rows.append(("heal", "Healing Bonus", f"{fp['26'] * 100:.1f}%", False, None))
+
+    top, bottom = 52, PB - 120
+    pitch = min(96, (bottom - top) / len(rows))
+    vsize = int(min(40, pitch * 0.44))
+    lsize = int(min(27, pitch * 0.30))
+    isz = int(min(40, pitch * 0.42))
     vfont = _font(vsize, "dxbold")
+    sfont = _font(max(14, int(pitch * 0.2)), "medium")
     y = top
-    for lab, val, crit in rows:
+    for kind, lab, val, crit, sub in rows:
+        cy = y + pitch / 2 - 4
+        canvas.alpha_composite(stat_icon(kind, isz), (556, int(cy - isz / 2)))
+        d = ImageDraw.Draw(canvas)
         vw = d.textlength(val, font=vfont)
-        ty = y + (pitch - vsize) / 2 - 4
-        txt(d, (556, ty + vsize * 0.22), lab, fit(d, lab, lsize, 395 - vw - 16, 18, "medium"), LILAC)
-        txt(d, (950, ty), val, vfont, GOLD if crit else WHITE, "ra", shadow=True)
+        vy = cy - (9 if sub else 0)
+        txt(d, (950, vy), val, vfont, GOLD if crit else WHITE, "rm", shadow=True)
+        lx = 556 + isz + 14
+        txt(d, (lx, vy), lab, fit(d, lab, lsize, 950 - vw - 16 - lx, 16, "medium"), LILAC, "lm")
+        if sub:
+            sy = cy + vsize * 0.5 + 5
+            txt(d, (950, sy), sub[1], sfont, (120, 230, 150), "rm")
+            bx = 950 - d.textlength(sub[1], font=sfont) - 8
+            txt(d, (bx, sy), sub[0], sfont, LILAC, "rm")
         ly = int(y + pitch - 4)
         d.line([(556, ly), (950, ly)], fill=(130, 118, 205), width=1)
         y += pitch
     total_cv = sum(artifact_cv(a) for a in arts)
-    txt(d, (556, PB - 88), "Total Crit Value", _font(29, "semi"), GOLD)
-    txt(d, (950, PB - 106), f"{total_cv:.1f}", _font(56, "dxbold"), GOLD, "ra", shadow=True)
+    txt(d, (556, PB - 58), "Total Crit Value", _font(26, "semi"), GOLD, "lm")
+    txt(d, (950, PB - 58), f"{total_cv:.1f}", _font(46, "dxbold"), GOLD, "rm", shadow=True)
 
     # ---------- السلاح ----------
     if weapon:
@@ -930,18 +1079,27 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         wlvl = (weapon.get("weapon") or {}).get("level", "?")
         aff = list(((weapon.get("weapon") or {}).get("affixMap") or {}).values())
         ref = f"R{aff[0] + 1}" if aff else ""
-        txt(d, (1156, 46), wname, fit(d, wname, 32, 305, 20, "xbold"), WHITE)
-        txt(d, (1156, 94), f"Lv. {wlvl}   {ref}", _font(26, "semi"), GOLD)
-        parts = []
-        for st in flat.get("weaponStats") or []:
-            lab, val = stat_text(st.get("appendPropId", ""), st.get("statValue", 0))
-            parts.append(f"{lab} {val}")
-        line = "   ".join(parts)
-        txt(d, (1156, 138), line, fit(d, line, 24, 305, 15, "medium"), LILAC)
+        txt(d, (1156, 46), wname, fit(d, wname, 30, 305, 18, "xbold"), WHITE)
+        txt(d, (1156, 88), f"Lv. {wlvl}   {ref}", _font(24, "semi"), GOLD)
+        px = 1156
+        pf = _font(23, "bold")
+        for st in (flat.get("weaponStats") or [])[:2]:
+            pid = st.get("appendPropId", "")
+            _, pv = stat_text(pid, st.get("statValue", 0))
+            pw = int(36 + d.textlength(pv, font=pf) + 14)
+            layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            ImageDraw.Draw(layer).rounded_rectangle(
+                (px, 128, px + pw, 164), radius=10, fill=(255, 255, 255, 30)
+            )
+            canvas.alpha_composite(layer)
+            canvas.alpha_composite(stat_icon(_STAT_KIND.get(pid, "atk"), 26), (px + 6, 133))
+            d = ImageDraw.Draw(canvas)
+            txt(d, (px + 36, 146), pv, pf, WHITE, "lm")
+            px += pw + 10
     else:
         txt(d, (1030, 100), "No weapon data", _font(26, "medium"), LILAC)
 
-    # ---------- الآرتيفاكتس ----------
+    # ---------- الآرتيفاكتس (أيقونات بدون كلام) ----------
     for i in range(min(5, len(arts))):
         y = ART_TOP + i * (ART_H + ART_GAP)
         it = arts[i]
@@ -951,20 +1109,25 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
             ai = img.resize((108, 108))
             canvas.paste(ai, (1004, y + 4), ai)
         lv = max((it.get("reliquary") or {}).get("level", 1) - 1, 0)
-        txt(d, (1058, y + 98), f"+{lv}", _font(20, "bold"), GOLD, "ma", stroke=2)
+        d = ImageDraw.Draw(canvas)
+        txt(d, (1058, y + 104), f"+{lv}", _font(20, "bold"), GOLD, "ma", stroke=2)
         main = flat.get("reliquaryMainstat") or {}
-        ml, mv = stat_text(main.get("mainPropId", ""), main.get("statValue", 0))
-        txt(d, (1124, y + 10), ml, _font(21, "medium"), LILAC)
-        txt(d, (1124, y + 36), mv, _font(42, "dxbold"), WHITE, shadow=True)
-        txt(d, (1124, y + 92), f"CV {artifact_cv(it):.1f}", _font(21, "semi"), GOLD)
-        sy = y + 8
-        for s in (flat.get("reliquarySubstats") or [])[:4]:
+        mpid = main.get("mainPropId", "")
+        _, mv = stat_text(mpid, main.get("statValue", 0))
+        canvas.alpha_composite(stat_icon(_STAT_KIND.get(mpid, "atk"), 30), (1124, y + 12))
+        d = ImageDraw.Draw(canvas)
+        txt(d, (1124, y + 74), mv, fit(d, mv, 38, 120, 20, "dxbold"), WHITE, "lm", shadow=True)
+        txt(d, (1124, y + 106), f"CV {artifact_cv(it):.1f}", _font(20, "semi"), GOLD, "lm")
+        for j, s in enumerate((flat.get("reliquarySubstats") or [])[:4]):
             pid = s.get("appendPropId", "")
-            sl, sv = stat_text(pid, s.get("statValue", 0))
-            col = GOLD if pid in CRIT_PROPS else WHITE
-            txt(d, (1274, sy), sl, _font(22, "medium"), LILAC)
-            txt(d, (1458, sy), sv, _font(22, "bold"), col, "ra")
-            sy += 28
+            _, sv = stat_text(pid, s.get("statValue", 0))
+            cx0 = 1254 + (j % 2) * 108
+            cy0 = y + 38 + (j // 2) * 52
+            canvas.alpha_composite(stat_icon(_STAT_KIND.get(pid, "atk"), 26), (cx0, cy0 - 13))
+            d = ImageDraw.Draw(canvas)
+            colr = GOLD if pid in CRIT_PROPS else WHITE
+            sv = "+" + sv
+            txt(d, (cx0 + 31, cy0), sv, fit(d, sv, 22, 72, 13, "bold"), colr, "lm")
 
     return pil_to_jpeg(canvas)
 
