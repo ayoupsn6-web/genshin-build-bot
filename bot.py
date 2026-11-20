@@ -12,6 +12,7 @@ import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -65,7 +66,7 @@ ACCOUNT_WORDS = {"حسابي", "حسابى", "حساب", "myaccount"}
 
 
 # ----------------------------------------------------------------------
-# قاعدة البيانات (ربط UID بحساب تلجرام + تعديلات الشخصيات)
+# قاعدة البيانات (ربط UID بحساب تلجرام + تعديلات الشخصيات + الردود)
 # ----------------------------------------------------------------------
 def _connect():
     if USE_PG:
@@ -100,7 +101,12 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS custom_chars ("
         f"avatar_id TEXT PRIMARY KEY, name TEXT, splash {blob})"
     )
+    db_run(
+        "CREATE TABLE IF NOT EXISTS replies ("
+        "word TEXT PRIMARY KEY, kind TEXT NOT NULL, file_id TEXT, body TEXT)"
+    )
     load_custom()
+    load_replies()
 
 
 def load_custom():
@@ -595,7 +601,6 @@ def _column(cd, cx, top, w, floor, tone=1.0, open_cap=False):
         (cx - cw // 2, top - int(cap_h * 0.2), cx + cw // 2, top + int(cap_h * 0.3)),
         fill=disc + (245,),
     )
-
 
 
 # ---------- أيقونات الإحصائيات (مرسومة بالكود، بدون كلام) ----------
@@ -1252,6 +1257,259 @@ def text_build(data, avatar_id):
 
 
 # ----------------------------------------------------------------------
+# الردود التلقائية (كلمة -> رد: نص / صورة / ملف / PDF / فيديو ...)
+# ----------------------------------------------------------------------
+_replies = {}  # الكلمة المطبّعة -> (kind, file_id, body)
+
+
+def norm(s):
+    """تطبيع: يشيل التشكيل والتطويل، يوحّد الهمزات، ويتجاهل المسافات وحالة الأحرف"""
+    s = re.sub(r"[\u064B-\u0652\u0640]", "", s or "")
+    s = s.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه"}))
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+_ADD_WORDS = {norm(x) for x in ("اضف رد", "اضافة رد", "إضافة رد", "اضف ردا", "add reply")}
+_DEL_WORDS = {norm(x) for x in ("حذف رد", "احذف رد", "امسح رد", "del reply")}
+_LIST_WORDS = {norm(x) for x in ("الردود", "قائمة الردود", "replies")}
+_CANCEL_WORDS = {norm(x) for x in ("الغاء", "إلغاء", "كنسل", "cancel")}
+
+
+def load_replies():
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT word, kind, file_id, body FROM replies")
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    _replies.clear()
+    for w, k, f, b in rows:
+        _replies[w] = (k, f, b)
+
+
+def save_reply(word, kind, file_id, body):
+    db_run(
+        f"INSERT INTO replies (word, kind, file_id, body) VALUES ({PH}, {PH}, {PH}, {PH}) "
+        "ON CONFLICT (word) DO UPDATE SET kind = excluded.kind, "
+        "file_id = excluded.file_id, body = excluded.body",
+        (word, kind, file_id, body),
+    )
+    _replies[word] = (kind, file_id, body)
+
+
+def delete_reply(word):
+    db_run(f"DELETE FROM replies WHERE word = {PH}", (word,))
+    _replies.pop(word, None)
+
+
+def extract_media(m):
+    """يرجع (kind, file_id, body) من أي رسالة، أو None"""
+    cap = m.caption
+    if m.photo:
+        return "photo", m.photo[-1].file_id, cap
+    if m.animation:  # لازم قبل document
+        return "animation", m.animation.file_id, cap
+    if m.video:
+        return "video", m.video.file_id, cap
+    if m.document:
+        return "document", m.document.file_id, cap
+    if m.audio:
+        return "audio", m.audio.file_id, cap
+    if m.voice:
+        return "voice", m.voice.file_id, cap
+    if m.video_note:
+        return "video_note", m.video_note.file_id, None
+    if m.sticker:
+        return "sticker", m.sticker.file_id, None
+    if m.text:
+        return "text", None, m.text
+    return None
+
+
+_SENDERS = {
+    "photo": "reply_photo",
+    "animation": "reply_animation",
+    "video": "reply_video",
+    "document": "reply_document",
+    "audio": "reply_audio",
+    "voice": "reply_voice",
+    "video_note": "reply_video_note",
+    "sticker": "reply_sticker",
+}
+
+_KIND_AR = {
+    "text": "نص",
+    "photo": "صورة",
+    "animation": "متحركة",
+    "video": "فيديو",
+    "document": "ملف",
+    "audio": "صوت",
+    "voice": "فويس",
+    "video_note": "فيديو دائري",
+    "sticker": "ستيكر",
+}
+
+
+async def send_reply(message, kind, file_id, body):
+    if kind == "text":
+        await message.reply_text(body)
+        return
+    fn = getattr(message, _SENDERS[kind])
+    if kind in ("sticker", "video_note"):
+        await fn(file_id)
+    else:
+        await fn(file_id, caption=body or None)
+
+
+# ---------- الإضافة خطوة بخطوة (للأدمن) ----------
+async def start_flow(upd, ctx, step):
+    ctx.user_data["flow"] = {"step": step}
+    if step == "word":
+        await upd.message.reply_text(
+            "✍️ أرسل الكلمة اللي تبي البوت يرد عليها.\n(للإلغاء اكتب: الغاء)"
+        )
+    else:
+        await upd.message.reply_text(
+            "🗑 أرسل الكلمة اللي تبي تحذف ردها.\n(للإلغاء اكتب: الغاء)"
+        )
+
+
+async def show_replies(upd):
+    if not _replies:
+        await upd.message.reply_text("ما في ردود محفوظة.")
+        return
+    await upd.message.reply_text(
+        "📋 الردود المحفوظة:\n\n"
+        + "\n".join(f"• {w}  →  {_KIND_AR.get(v[0], v[0])}" for w, v in _replies.items())
+    )
+
+
+async def admin_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """يمسك رسائل الأدمن أثناء خطوات إضافة/حذف رد (يشتغل قبل باقي الهاندلرز)"""
+    m = upd.message
+    st = ctx.user_data.get("flow")
+    if not m or not st or not _is_admin(upd):
+        return
+    text = (m.text or "").strip()
+    if text.startswith("/") and not text.lower().startswith("/cancel"):
+        return  # أوامر ثانية تشتغل عادي
+    if text.lower().startswith("/cancel") or norm(text) in _CANCEL_WORDS:
+        ctx.user_data.pop("flow", None)
+        await m.reply_text("تم الإلغاء ❌")
+        raise ApplicationHandlerStop
+
+    step = st["step"]
+    if step == "word":
+        word = norm(text)
+        if not word:
+            await m.reply_text("أرسل الكلمة كنص عادي.")
+            raise ApplicationHandlerStop
+        st["word"] = word
+        st["step"] = "reply"
+        extra = "\n⚠️ هذي الكلمة لها رد قديم وراح ينستبدل." if word in _replies else ""
+        await m.reply_text(
+            f"✅ الكلمة: {word}{extra}\n\n"
+            "الحين أرسل الرد: نص، صورة، ملف، PDF، فيديو، صوت، ستيكر...\n"
+            "(للإلغاء اكتب: الغاء)"
+        )
+        raise ApplicationHandlerStop
+
+    if step == "reply":
+        media = extract_media(m)
+        if not media:
+            await m.reply_text("هذا النوع مو مدعوم. أرسل نص أو صورة أو ملف أو فيديو.")
+            raise ApplicationHandlerStop
+        word = st["word"]
+        await asyncio.to_thread(save_reply, word, *media)
+        ctx.user_data.pop("flow", None)
+        await m.reply_text(
+            f"تم حفظ الرد ✅\nالكلمة: {word}\nالنوع: {_KIND_AR.get(media[0], media[0])}\n\n"
+            "جرّب اكتب الكلمة وشوف."
+        )
+        raise ApplicationHandlerStop
+
+    if step == "del":
+        word = norm(text)
+        if word not in _replies:
+            await m.reply_text("ما لقيت هذي الكلمة. اكتب  الردود  تشوف القائمة، أو اكتب الغاء.")
+            raise ApplicationHandlerStop
+        await asyncio.to_thread(delete_reply, word)
+        ctx.user_data.pop("flow", None)
+        await m.reply_text(f"تم حذف الرد على: {word} ✅")
+        raise ApplicationHandlerStop
+
+
+async def cmd_addreply(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    /addreply  (بدون شي) = يبدأ الإضافة خطوة بخطوة
+    /addreply الكلمة | النص  = رد نصي سريع
+    رد (Reply) على رسالة واكتب  /addreply الكلمة  = أي نوع
+    """
+    if not _is_admin(upd):
+        return
+    m = upd.message
+    parts = (m.text or "").split(None, 1)
+    raw = parts[1] if len(parts) > 1 else ""
+    src = m.reply_to_message
+
+    if src and raw:
+        word, media = norm(raw), extract_media(src)
+    elif "|" in raw:
+        w, b = raw.split("|", 1)
+        word, body = norm(w), b.strip()
+        media = ("text", None, body) if body else None
+    else:
+        await start_flow(upd, ctx, "word")
+        return
+
+    if not word or not media:
+        await m.reply_text(
+            "الاستخدام:\n"
+            "• اكتب  اضف رد  وأمشي معك خطوة خطوة\n"
+            "• /addreply الكلمة | النص"
+        )
+        return
+    await asyncio.to_thread(save_reply, word, *media)
+    await m.reply_text(f"تم حفظ الرد على: {word} ✅ ({_KIND_AR.get(media[0], media[0])})")
+
+
+async def on_addreply_media(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """ترسل الملف/الصورة والكابشن:  /addreply الكلمة"""
+    if not _is_admin(upd):
+        return
+    m = upd.message
+    word = norm(re.sub(r"^/addreply(@\w+)?\s+", "", m.caption or ""))
+    media = extract_media(m)
+    if not word or not media:
+        await m.reply_text("الكابشن لازم يكون:\n/addreply الكلمة")
+        return
+    await asyncio.to_thread(save_reply, word, media[0], media[1], None)
+    await m.reply_text(f"تم حفظ الرد على: {word} ✅ ({_KIND_AR.get(media[0], media[0])})")
+
+
+async def cmd_delreply(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    parts = (upd.message.text or "").split(None, 1)
+    if len(parts) < 2:
+        await start_flow(upd, ctx, "del")
+        return
+    word = norm(parts[1])
+    if word not in _replies:
+        await upd.message.reply_text("ما لقيت هذي الكلمة. اكتب  /replies  تشوف القائمة.")
+        return
+    await asyncio.to_thread(delete_reply, word)
+    await upd.message.reply_text("تم الحذف ✅")
+
+
+async def cmd_replies(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    await show_replies(upd)
+
+
+# ----------------------------------------------------------------------
 # أوامر البوت
 # ----------------------------------------------------------------------
 async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1340,6 +1598,25 @@ async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     text = upd.message.text.strip()
     user_id = upd.effective_user.id
+
+    # ---- كلمات الأدمن لإدارة الردود ----
+    if _is_admin(upd):
+        n = norm(text)
+        if n in _ADD_WORDS:
+            await start_flow(upd, ctx, "word")
+            return
+        if n in _DEL_WORDS:
+            await start_flow(upd, ctx, "del")
+            return
+        if n in _LIST_WORDS:
+            await show_replies(upd)
+            return
+
+    # ---- الردود التلقائية ----
+    r = _replies.get(norm(text))
+    if r:
+        await send_reply(upd.message, *r)
+        return
 
     if text.lower() in ACCOUNT_WORDS:
         await handle_account(upd, ctx)
@@ -1497,6 +1774,12 @@ HELP_USER = (
 HELP_ADMIN = (
     "\n\n━━━━━━━━━━\n"
     "🛠 أوامر الأدمن\n\n"
+    "💬 الردود التلقائية:\n"
+    "▫️ اكتب  اضف رد  وأمشي معك: ترسل الكلمة، بعدها ترسل الرد "
+    "(نص / صورة / ملف / PDF / فيديو / صوت / ستيكر).\n"
+    "▫️ اكتب  حذف رد  ثم الكلمة.\n"
+    "▫️ اكتب  الردود  لعرض كل الردود.\n"
+    "▫️ اكتب  الغاء  لإيقاف أي عملية.\n\n"
     "▫️ /setname رقم الاسم\n"
     "يغير اسم الشخصية. مثال:\n"
     "/setname 10000136 Columbina\n"
@@ -1625,6 +1908,10 @@ def main():
         log.warning("ADMIN_IDS فاضي: أوامر التعديل ما راح تشتغل")
 
     app = Application.builder().token(BOT_TOKEN).build()
+
+    # خطوات إضافة/حذف الردود (group=-1 عشان تشتغل قبل باقي الهاندلرز)
+    app.add_handler(MessageHandler(filters.ALL, admin_flow), group=-1)
+
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myaccount", handle_account))
     app.add_handler(CommandHandler("myid", cmd_myid))
@@ -1632,11 +1919,20 @@ def main():
     app.add_handler(CommandHandler("setname", cmd_setname))
     app.add_handler(CommandHandler("delchar", cmd_delchar))
     app.add_handler(CommandHandler("chars", cmd_chars))
+    app.add_handler(CommandHandler("addreply", cmd_addreply))
+    app.add_handler(CommandHandler("delreply", cmd_delreply))
+    app.add_handler(CommandHandler("replies", cmd_replies))
     app.add_handler(
         MessageHandler(
             (filters.PHOTO | filters.Document.IMAGE)
             & filters.CaptionRegex(r"^/setsplash\s+\d+"),
             on_splash,
+        )
+    )
+    app.add_handler(
+        MessageHandler(
+            filters.ATTACHMENT & filters.CaptionRegex(r"^/addreply(@\w+)?\s+\S"),
+            on_addreply_media,
         )
     )
     app.add_handler(CallbackQueryHandler(on_button))
