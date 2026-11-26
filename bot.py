@@ -91,10 +91,27 @@ def db_run(sql, params=(), fetch=False):
         conn.close()
 
 
+def db_all(sql, params=()):
+    """يرجع كل الصفوف"""
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
 def init_db():
     db_run(
         "CREATE TABLE IF NOT EXISTS bindings ("
         "user_id BIGINT PRIMARY KEY, uid TEXT NOT NULL)"
+    )
+    # جدول الحسابات المتعددة (كل مستخدم يقدر يربط أكثر من UID)
+    db_run(
+        "CREATE TABLE IF NOT EXISTS accounts ("
+        "user_id BIGINT NOT NULL, uid TEXT NOT NULL, "
+        "added_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (user_id, uid))"
     )
     blob = "BYTEA" if USE_PG else "BLOB"
     db_run(
@@ -105,8 +122,21 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS replies ("
         "word TEXT PRIMARY KEY, kind TEXT NOT NULL, file_id TEXT, body TEXT)"
     )
+    migrate_bindings()
     load_custom()
     load_replies()
+
+
+def migrate_bindings():
+    """ينقل الحسابات القديمة (جدول bindings) للجدول الجديد، مرة وحدة بس"""
+    try:
+        row = db_run("SELECT COUNT(*) FROM accounts", fetch=True)
+        if row and row[0] > 0:
+            return
+        for user_id, uid in db_all("SELECT user_id, uid FROM bindings"):
+            add_uid(user_id, uid, added_at=0)
+    except Exception:
+        log.exception("migrate bindings failed")
 
 
 def load_custom():
@@ -144,18 +174,26 @@ def delete_custom(aid):
     _custom.pop(aid, None)
 
 
-def get_uid(user_id):
-    row = db_run(
-        f"SELECT uid FROM bindings WHERE user_id = {PH}", (user_id,), fetch=True
+def get_uids(user_id):
+    """كل الـ UIDs المربوطة بحساب تلجرام (بترتيب الإضافة)"""
+    rows = db_all(
+        f"SELECT uid FROM accounts WHERE user_id = {PH} ORDER BY added_at, uid",
+        (user_id,),
     )
-    return row[0] if row else None
+    return [r[0] for r in rows]
 
 
-def set_uid(user_id, uid):
+def add_uid(user_id, uid, added_at=None):
     db_run(
-        f"INSERT INTO bindings (user_id, uid) VALUES ({PH}, {PH}) "
-        "ON CONFLICT (user_id) DO UPDATE SET uid = excluded.uid",
-        (user_id, uid),
+        f"INSERT INTO accounts (user_id, uid, added_at) VALUES ({PH}, {PH}, {PH}) "
+        "ON CONFLICT (user_id, uid) DO NOTHING",
+        (user_id, uid, int(time.time()) if added_at is None else added_at),
+    )
+
+
+def del_uid(user_id, uid):
+    db_run(
+        f"DELETE FROM accounts WHERE user_id = {PH} AND uid = {PH}", (user_id, uid)
     )
 
 
@@ -1515,14 +1553,14 @@ async def cmd_replies(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await upd.message.reply_text(
         "هلا! 👋\n\n"
-        "1) أرسل الـ UID حقك (أرقام فقط) وأربطه.\n"
-        "2) اكتب  حسابي  أو  /myaccount  عشان تشوف بروفايلك.\n"
+        "1) أرسل الـ UID حقك (أرقام فقط) وأربطه. تقدر تربط أكثر من حساب.\n"
+        "2) اكتب  حسابي  أو  /myaccount  عشان تشوف بروفايلك (إذا عندك أكثر من حساب تختار منهم).\n"
         "3) اضغط على الشخصية عشان تجيك صورة البيلد.\n\n"
         "مهم: في اللعبة فعّل إظهار تفاصيل الشخصيات في البروفايل."
     )
 
 
-async def send_account(message, uid):
+async def send_account(message, uid, owner_id):
     await load_store()
     data = await fetch_player(uid)
     p = data.get("playerInfo") or {}
@@ -1559,7 +1597,13 @@ async def send_account(message, uid):
         caption += "\nاضغط على شخصية عشان تشوف البيلد 👇"
     else:
         caption += "\nما في شخصيات معروضة في البروفايل (من اللعبة حط شخصيات في العرض)."
-    rows.insert(0, [InlineKeyboardButton("🔄 تغيير الـ UID", callback_data="chg")])
+    rows.insert(
+        0,
+        [
+            InlineKeyboardButton("➕ إضافة حساب", callback_data="chg"),
+            InlineKeyboardButton("🗑 حذف هذا الحساب", callback_data=f"del:{uid}:{owner_id}"),
+        ],
+    )
     markup = InlineKeyboardMarkup(rows)
 
     img = None
@@ -1572,25 +1616,40 @@ async def send_account(message, uid):
         await message.reply_text(caption, reply_markup=markup)
 
 
-async def handle_account(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user_id = upd.effective_user.id
-    uid = await asyncio.to_thread(get_uid, user_id)
-    if not uid:
-        await upd.message.reply_text("ما عندك UID مربوط. أرسل الـ UID حقك وأربطه.")
-        return
-    wait = await upd.message.reply_text("⏳ جاري جلب البروفايل...")
+async def show_account(message, uid, owner_id):
+    wait = await message.reply_text("⏳ جاري جلب البروفايل...")
     try:
-        await send_account(upd.message, uid)
+        await send_account(message, uid, owner_id)
     except EnkaError as e:
-        await upd.message.reply_text(e.arabic())
+        await message.reply_text(e.arabic())
     except Exception:
         log.exception("account failed")
-        await upd.message.reply_text("صار خطأ. جرب مرة ثانية بعد شوي.")
+        await message.reply_text("صار خطأ. جرب مرة ثانية بعد شوي.")
     finally:
         try:
             await wait.delete()
         except Exception:
             pass
+
+
+async def handle_account(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user_id = upd.effective_user.id
+    uids = await asyncio.to_thread(get_uids, user_id)
+    if not uids:
+        await upd.message.reply_text("ما عندك UID مربوط. أرسل الـ UID حقك وأربطه.")
+        return
+    if len(uids) == 1:
+        # حساب واحد: يفتحه على طول
+        await show_account(upd.message, uids[0], user_id)
+        return
+    # أكثر من حساب: أزرار فيها الـ UIDs
+    rows = [
+        [InlineKeyboardButton(f"UID: {u}", callback_data=f"acc:{u}:{user_id}")]
+        for u in uids
+    ]
+    await upd.message.reply_text(
+        "اختر الحساب اللي تبي تشوفه 👇", reply_markup=InlineKeyboardMarkup(rows)
+    )
 
 
 async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1625,9 +1684,11 @@ async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not UID_RE.match(text):
         return
 
-    bound = await asyncio.to_thread(get_uid, user_id)
-    if bound == text:
-        await upd.message.reply_text("حسابك مربوط من قبل ✅\nاكتب  حسابي  عشان تشوف البروفايل.")
+    uids = await asyncio.to_thread(get_uids, user_id)
+    if text in uids:
+        await upd.message.reply_text(
+            "هذا الحساب مربوط من قبل ✅\nاكتب  حسابي  عشان تشوف البروفايل."
+        )
         return
 
     try:
@@ -1647,8 +1708,6 @@ async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"UID: {text}\n\n"
         "تبغى تربط هذا الحساب؟"
     )
-    if bound:
-        msg += f"\n(راح يستبدل الحساب المربوط حاليا: {bound})"
     kb = InlineKeyboardMarkup(
         [
             [
@@ -1676,19 +1735,40 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("تم الإلغاء.")
             return
         uid = parts[1]
-        await asyncio.to_thread(set_uid, owner, uid)
+        await asyncio.to_thread(add_uid, owner, uid)
+        n = len(await asyncio.to_thread(get_uids, owner))
         await q.answer("تم الربط ✅")
         await q.edit_message_text(
-            f"تم ربط الـ UID: {uid} ✅\nاكتب  حسابي  عشان تشوف البروفايل."
+            f"تم ربط الـ UID: {uid} ✅\n"
+            f"عندك الحين {n} حساب.\n"
+            "اكتب  حسابي  عشان تشوف البروفايل."
         )
         return
 
-    # ---- تغيير UID ----
+    # ---- اختيار حساب / حذف حساب ----
+    if kind in ("acc", "del") and len(parts) == 3:
+        uid, owner = parts[1], int(parts[2])
+        if q.from_user.id != owner:
+            await q.answer("هذا الزر مو لك.", show_alert=True)
+            return
+        uids = await asyncio.to_thread(get_uids, owner)
+        if uid not in uids:
+            await q.answer("هذا الحساب مو مربوط عندك.", show_alert=True)
+            return
+        await q.answer()
+        if kind == "acc":
+            await show_account(q.message, uid, owner)
+        else:
+            await asyncio.to_thread(del_uid, owner, uid)
+            await ctx.bot.send_message(q.message.chat_id, f"تم حذف الحساب {uid} ✅")
+        return
+
+    # ---- إضافة UID جديد ----
     if kind == "chg":
         await q.answer()
         await ctx.bot.send_message(
             q.message.chat_id,
-            "أرسل الـ UID الجديد (أرقام فقط) وراح أسألك تأكد الربط ✅",
+            "أرسل الـ UID الجديد (أرقام فقط) وراح يندمج مع حساباتك ✅",
         )
         return
 
@@ -1764,10 +1844,11 @@ async def cmd_myid(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 HELP_USER = (
     "📖 طريقة الاستخدام\n\n"
-    "• أرسل الـ UID (أرقام فقط) وأربطه.\n"
-    "• اكتب  حسابي  أو  /myaccount  لعرض البروفايل.\n"
+    "• أرسل الـ UID (أرقام فقط) وأربطه. تقدر تربط أكثر من حساب.\n"
+    "• اكتب  حسابي  أو  /myaccount  لعرض البروفايل (إذا عندك أكثر من حساب تختار منهم).\n"
     "• اضغط على شخصية لتجيك صورة البيلد.\n"
-    "• زر 🔄 تغيير الـ UID يغير الحساب المربوط.\n\n"
+    "• زر ➕ إضافة حساب يضيف حساب جديد.\n"
+    "• زر 🗑 حذف هذا الحساب يحذف الحساب المفتوح من قائمتك.\n\n"
     "مهم: فعّل في اللعبة إظهار تفاصيل الشخصيات."
 )
 
