@@ -987,12 +987,23 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
 
     # ---------- صورة الشخصية (السبلاش) ----------
     if splash is not None:
-        scale = H / splash.height
-        rw = int(splash.width * scale)
-        big = splash.resize((rw, H))
-        left = max(0, (rw - SPLASH_W) // 2)
-        part = big.crop((left, 0, left + SPLASH_W, H))
-        canvas.alpha_composite(part, (0, 0))
+        bb = splash.getchannel("A").getbbox()  # نشيل الفراغ الشفاف حول الرسمة
+        if bb:
+            splash = splash.crop(bb)
+        box_w, box_h = SPLASH_W - 24, H - 150 - 70
+        sc = min(box_w / splash.width, box_h / splash.height)
+        cw_ = max(1, int(splash.width * sc))
+        ch_ = max(1, int(splash.height * sc))
+        chibi = splash.resize((cw_, ch_), Image.LANCZOS)
+        cx_ = (SPLASH_W - cw_) // 2
+        cy_ = 70 + (box_h - ch_)  # ملصوقة بأسفل المنطقة، واقفة على الأرضية
+        halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(halo).ellipse(
+            (cx_ - 20, cy_ + ch_ - 70, cx_ + cw_ + 20, cy_ + ch_ + 25),
+            fill=(190, 180, 255, 80),
+        )
+        canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(22)))
+        canvas.alpha_composite(chibi, (cx_, cy_))
     SH = 200
     shade = Image.new("RGBA", (SPLASH_W, SH))
     sd = ImageDraw.Draw(shade)
@@ -1252,7 +1263,7 @@ async def _generate_own(uid, aid):
     if custom_splash:
         splash_icon = None
     elif side:
-        splash_icon = side.replace("UI_AvatarIcon_Side_", "UI_Gacha_AvatarImg_")
+        splash_icon = side  # أيقونة التشيبي الرسمية (UI_AvatarIcon_Side_*)
     else:
         splash_icon = None
 
@@ -1586,7 +1597,7 @@ async def send_account(message, uid, owner_id):
         if aid is None:
             continue
         label = f"{char_name(aid)} • Lv.{a.get('level', '?')}"
-        row.append(InlineKeyboardButton(label, callback_data=f"b:{aid}:{uid}"))
+        row.append(InlineKeyboardButton(label, callback_data=f"b:{aid}:{uid}:{owner_id}"))
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -1600,7 +1611,7 @@ async def send_account(message, uid, owner_id):
     rows.insert(
         0,
         [
-            InlineKeyboardButton("➕ إضافة حساب", callback_data="chg"),
+            InlineKeyboardButton("➕ إضافة حساب", callback_data=f"chg:{owner_id}"),
             InlineKeyboardButton("🗑 حذف هذا الحساب", callback_data=f"del:{uid}:{owner_id}"),
         ],
     )
@@ -1724,12 +1735,19 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     parts = (q.data or "").split(":")
     kind = parts[0]
 
+    # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
+    expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2}
+    if kind in expected:
+        if len(parts) != expected[kind] or not parts[-1].isdigit():
+            await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
+            return
+        if q.from_user.id != int(parts[-1]):
+            await q.answer("هذا الزر مو لك، اكتب الأمر بنفسك 🚫", show_alert=True)
+            return
+
     # ---- ربط / إلغاء ----
     if kind in ("bind", "cancel"):
         owner = int(parts[-1])
-        if q.from_user.id != owner:
-            await q.answer("هذا الزر مو لك.", show_alert=True)
-            return
         if kind == "cancel":
             await q.answer()
             await q.edit_message_text("تم الإلغاء.")
@@ -1746,11 +1764,8 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- اختيار حساب / حذف حساب ----
-    if kind in ("acc", "del") and len(parts) == 3:
+    if kind in ("acc", "del"):
         uid, owner = parts[1], int(parts[2])
-        if q.from_user.id != owner:
-            await q.answer("هذا الزر مو لك.", show_alert=True)
-            return
         uids = await asyncio.to_thread(get_uids, owner)
         if uid not in uids:
             await q.answer("هذا الحساب مو مربوط عندك.", show_alert=True)
@@ -1773,7 +1788,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- بيلد شخصية ----
-    if kind == "b" and len(parts) == 3:
+    if kind == "b":
         aid, uid = parts[1], parts[2]
         await q.answer("⏳ جاري التجهيز...")
         chat_id = q.message.chat_id
@@ -1865,15 +1880,15 @@ HELP_ADMIN = (
     "يغير اسم الشخصية. مثال:\n"
     "/setname 10000136 Columbina\n"
     "الرقم تلقاه في الزر (Character 10000136).\n\n"
-    "▫️ /setsplash رقم\n"
-    "يحط صورة الشخصية. أرسل الصورة (يفضل كـ ملف) "
+    "▫️ /setchibi رقم\n"
+    "يحط صورة تشيبي مخصصة للشخصية (بدل الأيقونة الرسمية). أرسل الصورة (يفضل كـ ملف) "
     "واكتب في الكابشن:\n"
-    "/setsplash 10000136\n"
-    "نصيحة: صورة عريضة والشخصية في النص، وPNG شفاف أحسن.\n\n"
+    "/setchibi 10000136\n"
+    "نصيحة: PNG شفاف أحسن. (/setsplash يشتغل بعد)\n\n"
     "▫️ /chars\n"
-    "يعرض الشخصيات المعدلة وهل لها اسم/سبلاش.\n\n"
+    "يعرض الشخصيات المعدلة وهل لها اسم/تشيبي.\n\n"
     "▫️ /delchar رقم\n"
-    "يحذف تعديلات الشخصية (الاسم والسبلاش).\n\n"
+    "يحذف تعديلات الشخصية (الاسم والتشيبي).\n\n"
     "▫️ /myid\n"
     "يعرض آيديك (تحطه في ADMIN_IDS).\n\n"
     "💡 التعديلات تتحفظ في القاعدة وتشتغل فوراً. "
@@ -1917,20 +1932,20 @@ async def cmd_chars(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await upd.message.reply_text("ما في شخصيات معدلة.")
         return
     lines = [
-        f"{a}: {c.get('name') or '—'} | سبلاش: {'✅' if c.get('splash') else '❌'}"
+        f"{a}: {c.get('name') or '—'} | تشيبي: {'✅' if c.get('splash') else '❌'}"
         for a, c in _custom.items()
     ]
     await upd.message.reply_text("\n".join(lines))
 
 
 async def on_splash(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """صورة (أو ملف صورة) والكابشن:  /setsplash 10000136"""
+    """صورة (أو ملف صورة) والكابشن:  /setchibi 10000136"""
     if not _is_admin(upd):
         return
     m = upd.message
     parts = (m.caption or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await m.reply_text("الكابشن لازم يكون:\n/setsplash 10000136")
+        await m.reply_text("الكابشن لازم يكون:\n/setchibi 10000136")
         return
     aid = parts[1]
     try:
@@ -1946,7 +1961,7 @@ async def on_splash(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         img.save(buf, "PNG", optimize=True)
         await asyncio.to_thread(save_custom, aid, None, buf.getvalue())
         _cards_cache.clear()
-        await m.reply_text(f"تم حفظ السبلاش لـ {aid} ✅")
+        await m.reply_text(f"تم حفظ صورة التشيبي لـ {aid} ✅")
     except Exception:
         log.exception("setsplash failed")
         await m.reply_text("ما قدرت أقرأ الصورة. جرب ترسلها كملف.")
@@ -2006,7 +2021,7 @@ def main():
     app.add_handler(
         MessageHandler(
             (filters.PHOTO | filters.Document.IMAGE)
-            & filters.CaptionRegex(r"^/setsplash\s+\d+"),
+            & filters.CaptionRegex(r"^/set(splash|chibi)\s+\d+"),
             on_splash,
         )
     )
