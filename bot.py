@@ -122,6 +122,12 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS replies ("
         "word TEXT PRIMARY KEY, kind TEXT NOT NULL, file_id TEXT, body TEXT)"
     )
+    for col, typ in (("element", "TEXT"), ("frame", blob)):
+        try:
+            ine = "IF NOT EXISTS " if USE_PG else ""
+            db_run(f"ALTER TABLE custom_chars ADD COLUMN {ine}{col} {typ}")
+        except Exception:
+            pass  # العمود موجود من قبل
     migrate_bindings()
     load_custom()
     load_replies()
@@ -144,29 +150,48 @@ def load_custom():
     conn = _connect()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT avatar_id, name, splash FROM custom_chars")
+        cur.execute("SELECT avatar_id, name, splash, element, frame FROM custom_chars")
         rows = cur.fetchall()
     finally:
         conn.close()
     _custom.clear()
-    for aid, name, sp in rows:
-        _custom[aid] = {"name": name, "splash": bytes(sp) if sp else None}
+    for aid, name, sp, el, fr in rows:
+        _custom[aid] = {
+            "name": name,
+            "splash": bytes(sp) if sp else None,
+            "element": el,
+            "frame": bytes(fr) if fr else None,
+        }
 
 
-def save_custom(aid, name=None, splash=None):
-    """يحفظ الاسم و/أو السبلاش. اللي ما تمرره يبقى على حاله."""
-    cur = dict(_custom.get(aid) or {"name": None, "splash": None})
+def save_custom(aid, name=None, splash=None, element=None, frame=None):
+    """يحفظ الحقول اللي تمررها فقط، والباقي يبقى على حاله."""
+    cur = dict(_custom.get(aid) or {})
+    for k in ("name", "splash", "element", "frame"):
+        cur.setdefault(k, None)
     if name is not None:
         cur["name"] = name
     if splash is not None:
         cur["splash"] = splash
+    if element is not None:
+        cur["element"] = element
+    if frame is not None:
+        cur["frame"] = frame
     db_run(
-        f"INSERT INTO custom_chars (avatar_id, name, splash) VALUES ({PH}, {PH}, {PH}) "
-        "ON CONFLICT (avatar_id) DO UPDATE SET "
-        "name = excluded.name, splash = excluded.splash",
-        (aid, cur["name"], cur["splash"]),
+        f"INSERT INTO custom_chars (avatar_id, name, splash, element, frame) "
+        f"VALUES ({PH}, {PH}, {PH}, {PH}, {PH}) "
+        "ON CONFLICT (avatar_id) DO UPDATE SET name = excluded.name, "
+        "splash = excluded.splash, element = excluded.element, frame = excluded.frame",
+        (aid, cur["name"], cur["splash"], cur["element"], cur["frame"]),
     )
     _custom[aid] = cur
+
+
+def clear_custom_field(aid, field):
+    assert field in ("name", "splash", "element", "frame")
+    db_run(f"UPDATE custom_chars SET {field} = NULL WHERE avatar_id = {PH}", (aid,))
+    if aid in _custom:
+        _custom[aid][field] = None
 
 
 def delete_custom(aid):
@@ -330,6 +355,15 @@ def char_name(avatar_id):
     if n:
         return n
     return f"Character {avatar_id}"
+
+
+def char_element(aid):
+    """عنصر الشخصية: تعديل الأدمن أولا، بعدين بيانات Enka"""
+    k = str(aid)
+    el = (_custom.get(k) or {}).get("element")
+    if el:
+        return el
+    return ((_store["chars"] or {}).get(k) or {}).get("Element")
 
 
 def weapon_name(item):
@@ -853,17 +887,66 @@ def _glass2(canvas, outlines, box, radius=20):
     outlines.rounded_rectangle(box, radius=radius, outline=(160, 140, 235, 130), width=2)
 
 
+_ELEMENTS = {
+    "Fire": "pyro",
+    "Water": "hydro",
+    "Wind": "anemo",
+    "Electric": "electro",
+    "Ice": "cryo",
+    "Rock": "geo",
+    "Grass": "dendro",
+}
+
+
+def _theme_frame(canvas, box, kind, color):
+    """إطار بثيم عنصر الشخصية: حد متوهج + خط داخلي + أيقونات العنصر في الزوايا"""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    W, H = canvas.size
+    x0, y0, x1, y1 = box
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).rounded_rectangle(box, radius=22, outline=color + (210,), width=7)
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(7)))
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(lay)
+    ld.rounded_rectangle(box, radius=22, outline=color + (255,), width=3)
+    ld.rounded_rectangle(
+        (x0 + 9, y0 + 9, x1 - 9, y1 - 9), radius=15, outline=color + (110,), width=1
+    )
+    # زخرفة: معينات صغيرة على الجوانب
+    for cx, cy in ((x0, (y0 + y1) // 2), (x1, (y0 + y1) // 2), ((x0 + x1) // 2, y1)):
+        ld.polygon([(cx, cy - 9), (cx + 9, cy), (cx, cy + 9), (cx - 9, cy)],
+                   fill=(16, 12, 50, 255), outline=color + (255,))
+    # أيقونات العنصر (يمين فوق + يمين تحت)
+    for cx, cy in ((x1 - 26, y0 + 24), (x1 - 26, y1 - 24)):
+        ld.ellipse((cx - 22, cy - 22, cx + 22, cy + 22), fill=(16, 12, 50, 240),
+                   outline=color + (255,), width=3)
+    canvas.alpha_composite(lay)
+    for cx, cy in ((x1 - 26, y0 + 24), (x1 - 26, y1 - 24)):
+        canvas.alpha_composite(stat_icon(kind or "atk", 30), (cx - 15, cy - 15))
+
+
 # مقاس البطاقة النهائي (عرض × ارتفاع)
 CARD_W, CARD_H = 1462, 609
 
 
-def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
+def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, frame=None):
     """rank: نص جاهز مثل 'TOP 2%' أو None إذا ما في ترتيب"""
     import random
 
     from PIL import Image, ImageDraw, ImageFilter
 
     splash, weapon_img, art_imgs = imgs[0], imgs[1], imgs[2:]
+    kind_el = _ELEMENTS.get(element)
+    if kind_el is None:  # احتياط: أعلى بونص عنصري
+        fp0 = avatar.get("fightPropMap") or {}
+        v, n = max(
+            (fp0.get(k, 0), n)
+            for k, n in (("40", "pyro"), ("41", "electro"), ("42", "hydro"),
+                         ("43", "dendro"), ("44", "anemo"), ("45", "geo"), ("46", "cryo"))
+        )
+        kind_el = n if v > 0 else None
+    TH = _KIND_COLOR.get(kind_el, LILAC)
     W, H = CARD_W, CARD_H
     PB = H - 20  # أسفل اللوحات
     STRIP_SCALE = 1.3
@@ -1000,7 +1083,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ImageDraw.Draw(halo).ellipse(
             (cx_ - 20, cy_ + ch_ - 70, cx_ + cw_ + 20, cy_ + ch_ + 25),
-            fill=(190, 180, 255, 80),
+            fill=TH + (95,),
         )
         canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(22)))
         canvas.alpha_composite(chibi, (cx_, cy_))
@@ -1022,6 +1105,17 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None):
         y = ART_TOP + i * (ART_H + ART_GAP)
         _glass2(canvas, od, (RX0, y, RX1, y + ART_H), 16)
     canvas.alpha_composite(outlines)
+    drawn = False
+    if frame:
+        try:
+            fi = Image.open(io.BytesIO(frame)).convert("RGBA")
+            fi = fi.resize((SPLASH_W - 2, H - 8), Image.LANCZOS)
+            canvas.alpha_composite(fi, (4, 4))
+            drawn = True
+        except Exception:
+            log.exception("custom frame failed")
+    if not drawn:
+        _theme_frame(canvas, (4, 4, SPLASH_W + 2, H - 4), kind_el, TH)
     d = ImageDraw.Draw(canvas)
 
     # ---------- الاسم + الترتيب ----------
@@ -1277,7 +1371,15 @@ async def _generate_own(uid, aid):
 
         imgs[0] = Image.open(io.BytesIO(custom_splash)).convert("RGBA")
     return await asyncio.to_thread(
-        _render_own_card, avatar, char_name(aid), weapon, arts, imgs, rank
+        _render_own_card,
+        avatar,
+        char_name(aid),
+        weapon,
+        arts,
+        imgs,
+        rank,
+        char_element(aid),
+        (_custom.get(str(aid)) or {}).get("frame"),
     )
 
 
@@ -1449,6 +1551,9 @@ async def admin_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
 
     step = st["step"]
+    if step in CHAR_STEPS:
+        await char_flow(upd, ctx, st, text)
+        raise ApplicationHandlerStop
     if step == "word":
         word = norm(text)
         if not word:
@@ -1681,6 +1786,9 @@ async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if n in _LIST_WORDS:
             await show_replies(upd)
             return
+        if n in _PANEL_WORDS:
+            await send_panel(ctx.bot, upd.message.chat_id, user_id)
+            return
 
     # ---- الردود التلقائية ----
     r = _replies.get(norm(text))
@@ -1736,7 +1844,8 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kind = parts[0]
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
-    expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2}
+    expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -1787,6 +1896,15 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # ---- لوحة الأدمن ----
+    if kind in ("pn", "ed", "eda", "elm"):
+        if q.from_user.id not in ADMIN_IDS:
+            await q.answer("للأدمن فقط.", show_alert=True)
+            return
+        await q.answer()
+        await admin_button(q, ctx, parts)
+        return
+
     # ---- بيلد شخصية ----
     if kind == "b":
         aid, uid = parts[1], parts[2]
@@ -1811,7 +1929,17 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             try:
                 img = await get_card(uid, aid)
                 if img:
-                    await ctx.bot.send_photo(chat_id, photo=img, caption=name)
+                    markup = None
+                    if q.from_user.id in ADMIN_IDS:
+                        markup = InlineKeyboardMarkup(
+                            [[InlineKeyboardButton(
+                                "⚙️ تعديل الشخصية",
+                                callback_data=f"ed:{aid}:{uid}:{q.from_user.id}",
+                            )]]
+                        )
+                    await ctx.bot.send_photo(
+                        chat_id, photo=img, caption=name, reply_markup=markup
+                    )
                     sent = True
             except Exception:
                 log.exception("card generation failed")
@@ -1870,6 +1998,9 @@ HELP_USER = (
 HELP_ADMIN = (
     "\n\n━━━━━━━━━━\n"
     "🛠 أوامر الأدمن\n\n"
+    "🧩 لوحة الشخصيات: اكتب  لوحة  أو /panel\n"
+    "فيها إضافة شخصية جديدة (رقم + اسم + عنصر + صورة تشيبي) وتعديل أي شخصية "
+    "(اسم / تشيبي / عنصر / إطار مخصص / معاينة). نفس التعديل يطلع لك بزر ⚙️ تحت أي بيلد.\n\n"
     "💬 الردود التلقائية:\n"
     "▫️ اكتب  اضف رد  وأمشي معك: ترسل الكلمة، بعدها ترسل الرد "
     "(نص / صورة / ملف / PDF / فيديو / صوت / ستيكر).\n"
@@ -1967,6 +2098,305 @@ async def on_splash(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await m.reply_text("ما قدرت أقرأ الصورة. جرب ترسلها كملف.")
 
 
+# ----------------------------------------------------------------------
+# لوحة تعديل الشخصيات (للأدمن): تعديل الاسم / التشيبي / العنصر / الإطار + إضافة شخصية جديدة
+# ----------------------------------------------------------------------
+CHAR_STEPS = {"e_id", "n_id", "e_name", "n_name", "n_elem", "e_chibi", "n_chibi", "e_frame"}
+EL_AR = {
+    "Fire": "🔥 بيرو",
+    "Water": "💧 هيدرو",
+    "Wind": "🌪 أنيمو",
+    "Electric": "⚡ إلكترو",
+    "Ice": "❄️ كريو",
+    "Rock": "🪨 جيو",
+    "Grass": "🌿 دندرو",
+}
+CANCEL_HINT = "\n(للإلغاء اكتب: الغاء)"
+_PANEL_WORDS = {norm(x) for x in ("لوحة", "لوحة التحكم", "panel")}
+
+
+def panel_markup(owner):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("➕ إضافة شخصية جديدة", callback_data=f"pn:add:{owner}")],
+            [
+                InlineKeyboardButton("📋 الشخصيات المعدلة", callback_data=f"pn:list:{owner}"),
+                InlineKeyboardButton("🔎 تعديل برقم", callback_data=f"pn:byid:{owner}"),
+            ],
+        ]
+    )
+
+
+async def send_panel(bot, chat_id, owner):
+    await bot.send_message(
+        chat_id,
+        "🛠 لوحة الشخصيات\n\n"
+        "• إضافة شخصية جديدة (مثل اللي تنزل مع التحديثات): أرسل الرقم والاسم والصورة، "
+        "وباقي البيانات (السلاح والآرتيفاكتس والستات) تنسحب تلقائيا من Enka.\n"
+        "• لتعديل شخصية: اضغط ⚙️ تعديل تحت صورة البيلد، أو من هنا.",
+        reply_markup=panel_markup(owner),
+    )
+
+
+def edit_status(aid):
+    c = _custom.get(aid) or {}
+    return (
+        f"⚙️ {char_name(aid)}  ({aid})\n\n"
+        f"العنصر: {EL_AR.get(char_element(aid), 'تلقائي')}\n"
+        f"صورة تشيبي مخصصة: {'✅' if c.get('splash') else '❌ (الأيقونة الرسمية)'}\n"
+        f"إطار مخصص: {'✅' if c.get('frame') else '❌ (إطار العنصر)'}"
+    )
+
+
+def edit_markup(aid, owner):
+    def b(label, act):
+        return InlineKeyboardButton(label, callback_data=f"eda:{act}:{aid}:{owner}")
+
+    return InlineKeyboardMarkup(
+        [
+            [b("✏️ الاسم", "name"), b("🖼 صورة التشيبي", "chibi")],
+            [b("🎨 العنصر", "elem"), b("🖌 صورة الإطار", "frame")],
+            [b("👁 معاينة", "prev"), b("🧹 حذف الإطار المخصص", "rmframe")],
+            [b("🗑 حذف كل تعديلات الشخصية", "rmall")],
+            [InlineKeyboardButton("🔙 اللوحة", callback_data=f"pn:home:{owner}")],
+        ]
+    )
+
+
+def element_markup(aid, owner):
+    items = list(EL_AR.items())
+    rows = []
+    for i in range(0, len(items), 2):
+        rows.append(
+            [
+                InlineKeyboardButton(lab, callback_data=f"elm:{el}:{aid}:{owner}")
+                for el, lab in items[i : i + 2]
+            ]
+        )
+    rows.append([InlineKeyboardButton("🔄 تلقائي", callback_data=f"elm:Auto:{aid}:{owner}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_edit_menu(bot, chat_id, aid, owner):
+    await bot.send_message(chat_id, edit_status(aid), reply_markup=edit_markup(aid, owner))
+
+
+async def read_image_png(m, limit=2400):
+    """يقرأ صورة/ملف صورة من الرسالة ويرجعها PNG bytes"""
+    from PIL import Image
+
+    src = m.document or (m.photo[-1] if m.photo else None)
+    if src is None:
+        return None
+    f = await src.get_file()
+    raw = bytes(await f.download_as_bytearray())
+    img = Image.open(io.BytesIO(raw)).convert("RGBA")
+    if max(img.size) > limit:
+        img.thumbnail((limit, limit))
+    buf = io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+async def preview_card(ctx, chat_id, aid, owner):
+    ed = ctx.user_data.get("edit") or {}
+    uid = ed.get("uid") if str(ed.get("aid")) == str(aid) else None
+    uids = [uid] if uid and uid != "0" else await asyncio.to_thread(get_uids, owner)
+    for u in uids:
+        try:
+            data = await fetch_player(u)
+        except Exception:
+            continue
+        if any(str(a.get("avatarId")) == str(aid) for a in data.get("avatarInfoList") or []):
+            await load_store()
+            async with _gen_lock:
+                img = await _generate_own(u, aid)
+            await ctx.bot.send_photo(chat_id, photo=img, caption=f"معاينة: {char_name(aid)}")
+            return
+    await ctx.bot.send_message(
+        chat_id,
+        "ما لقيت شخصية بهذا الرقم معروضة في حساباتك المربوطة، فما أقدر أسوي معاينة.\n"
+        "افتح حساب فيه الشخصية واضغط عليها، وبتطلع لك الصورة النهائية.",
+    )
+
+
+async def char_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE, st, text):
+    """خطوات إضافة/تعديل شخصية (تُستدعى من admin_flow)"""
+    m = upd.message
+    owner = upd.effective_user.id
+    chat_id = m.chat_id
+    step = st["step"]
+
+    if step in ("n_id", "e_id"):
+        if not text.isdigit() or len(text) < 5:
+            await m.reply_text("أرسل رقم الشخصية (أرقام فقط) مثل 10000136." + CANCEL_HINT)
+            return
+        if step == "e_id":
+            ctx.user_data.pop("flow", None)
+            ctx.user_data["edit"] = {"aid": text, "uid": "0"}
+            await send_edit_menu(ctx.bot, chat_id, text, owner)
+            return
+        st["aid"], st["step"] = text, "n_name"
+        known = not char_name(text).startswith("Character ")
+        hint = f"\nالاسم الحالي: {char_name(text)}" if known else ""
+        await m.reply_text("✅ الرقم: " + text + hint + "\n\nأرسل اسم الشخصية (مثل ما تبيه يطلع في البطاقة)." + CANCEL_HINT)
+        return
+
+    aid = st.get("aid")
+    if step in ("e_name", "n_name"):
+        if not text:
+            await m.reply_text("أرسل الاسم كنص.")
+            return
+        await asyncio.to_thread(save_custom, aid, text[:40])
+        _cards_cache.clear()
+        if step == "e_name":
+            ctx.user_data.pop("flow", None)
+            await m.reply_text("تم تغيير الاسم ✅")
+            await send_edit_menu(ctx.bot, chat_id, aid, owner)
+        else:
+            st["step"] = "n_elem"
+            await m.reply_text(
+                "تم ✅ الحين اختر عنصر الشخصية (يحدد لون الإطار):",
+                reply_markup=element_markup(aid, owner),
+            )
+        return
+
+    if step == "n_elem":
+        await m.reply_text("اختر العنصر من الأزرار اللي فوق، أو اكتب الغاء.")
+        return
+
+    if step in ("e_chibi", "n_chibi", "e_frame"):
+        try:
+            png = await read_image_png(m)
+        except Exception:
+            log.exception("read image failed")
+            png = None
+        if not png:
+            await m.reply_text("ما قدرت أقرأ الصورة. أرسلها كصورة أو كملف (PNG أحسن)." + CANCEL_HINT)
+            return
+        if step == "e_frame":
+            await asyncio.to_thread(save_custom, aid, None, None, None, png)
+        else:
+            await asyncio.to_thread(save_custom, aid, None, png)
+        _cards_cache.clear()
+        ctx.user_data.pop("flow", None)
+        await m.reply_text("تم الحفظ ✅" + ("\nتقدر تضيف إطار مخصص من القائمة تحت." if step == "n_chibi" else ""))
+        await send_edit_menu(ctx.bot, chat_id, aid, owner)
+
+
+async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
+    kind = parts[0]
+    owner = q.from_user.id
+    chat_id = q.message.chat_id
+
+    def flow(step, aid=None):
+        ctx.user_data["flow"] = {"step": step, "aid": aid}
+
+    if kind == "pn":
+        act = parts[1]
+        if act == "home":
+            await send_panel(ctx.bot, chat_id, owner)
+        elif act == "add":
+            flow("n_id")
+            await ctx.bot.send_message(
+                chat_id,
+                "➕ شخصية جديدة\n\nأرسل رقم الشخصية (avatarId). "
+                "تلقاه على زرها في البروفايل مكتوب Character 10000xxx." + CANCEL_HINT,
+            )
+        elif act == "byid":
+            flow("e_id")
+            await ctx.bot.send_message(chat_id, "أرسل رقم الشخصية اللي تبي تعدلها." + CANCEL_HINT)
+        elif act == "list":
+            if not _custom:
+                await ctx.bot.send_message(chat_id, "ما في شخصيات معدلة للحين.")
+                return
+            btns = [
+                InlineKeyboardButton(
+                    f"{c.get('name') or char_name(a)} ({a[-3:]})",
+                    callback_data=f"ed:{a}:0:{owner}",
+                )
+                for a, c in list(_custom.items())[:40]
+            ]
+            rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+            await ctx.bot.send_message(
+                chat_id, "📋 اختر شخصية لتعديلها:", reply_markup=InlineKeyboardMarkup(rows)
+            )
+        return
+
+    if kind == "ed":
+        aid, uid = parts[1], parts[2]
+        ctx.user_data["edit"] = {"aid": aid, "uid": uid}
+        await send_edit_menu(ctx.bot, chat_id, aid, owner)
+        return
+
+    if kind == "elm":
+        el, aid = parts[1], parts[2]
+        if el == "Auto":
+            await asyncio.to_thread(clear_custom_field, aid, "element")
+        elif el in EL_AR:
+            await asyncio.to_thread(save_custom, aid, None, None, el)
+        _cards_cache.clear()
+        st = ctx.user_data.get("flow") or {}
+        if st.get("step") == "n_elem" and str(st.get("aid")) == str(aid):
+            st["step"] = "n_chibi"
+            await ctx.bot.send_message(
+                chat_id,
+                "تم ✅ الحين أرسل صورة التشيبي (PNG شفاف أحسن، يفضل كملف).\n"
+                "وإذا ما تبيها الحين اكتب الغاء وتضيفها بعدين من زر ⚙️ تعديل." + CANCEL_HINT,
+            )
+        else:
+            await send_edit_menu(ctx.bot, chat_id, aid, owner)
+        return
+
+    if kind == "eda":
+        act, aid = parts[1], parts[2]
+        if act == "name":
+            flow("e_name", aid)
+            await ctx.bot.send_message(chat_id, "أرسل الاسم الجديد." + CANCEL_HINT)
+        elif act == "chibi":
+            flow("e_chibi", aid)
+            await ctx.bot.send_message(
+                chat_id, "أرسل صورة التشيبي (PNG شفاف أحسن، يفضل كملف)." + CANCEL_HINT
+            )
+        elif act == "frame":
+            flow("e_frame", aid)
+            await ctx.bot.send_message(
+                chat_id,
+                "أرسل صورة الإطار: PNG شفاف مقاسه 398×601 (يغطي لوحة الشخصية اليسار، "
+                "ويتمدد تلقائيا لو مقاسه غير)." + CANCEL_HINT,
+            )
+        elif act == "elem":
+            await ctx.bot.send_message(
+                chat_id, "اختر العنصر:", reply_markup=element_markup(aid, owner)
+            )
+        elif act == "rmframe":
+            await asyncio.to_thread(clear_custom_field, aid, "frame")
+            _cards_cache.clear()
+            await ctx.bot.send_message(chat_id, "تم حذف الإطار المخصص ✅ (رجع إطار العنصر)")
+        elif act == "rmall":
+            await asyncio.to_thread(delete_custom, aid)
+            _cards_cache.clear()
+            await ctx.bot.send_message(chat_id, "تم حذف كل تعديلات الشخصية ✅")
+        elif act == "prev":
+            wait = await ctx.bot.send_message(chat_id, "⏳ جاري المعاينة...")
+            try:
+                await preview_card(ctx, chat_id, aid, owner)
+            except Exception:
+                log.exception("preview failed")
+                await ctx.bot.send_message(chat_id, "ما قدرت أسوي المعاينة. جرب بعد شوي.")
+            finally:
+                try:
+                    await wait.delete()
+                except Exception:
+                    pass
+
+
+async def cmd_panel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    await send_panel(ctx.bot, upd.message.chat_id, upd.effective_user.id)
+
+
 async def on_error(upd, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Unhandled error", exc_info=ctx.error)
 
@@ -2012,6 +2442,7 @@ def main():
     app.add_handler(CommandHandler("myaccount", handle_account))
     app.add_handler(CommandHandler("myid", cmd_myid))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("panel", cmd_panel))
     app.add_handler(CommandHandler("setname", cmd_setname))
     app.add_handler(CommandHandler("delchar", cmd_delchar))
     app.add_handler(CommandHandler("chars", cmd_chars))
