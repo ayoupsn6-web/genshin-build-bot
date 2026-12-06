@@ -926,6 +926,117 @@ def _theme_frame(canvas, box, kind, color):
         canvas.alpha_composite(stat_icon(kind or "atk", 30), (cx - 15, cy - 15))
 
 
+# ---------- بطاقة الشخصية (نفس بطاقة اللعبة لكل الشخصيات) ----------
+_CARD_BG = {  # (لون الوسط، لون الأطراف)
+    "hydro": ((128, 176, 224), (40, 82, 156)),
+    "pyro": ((236, 140, 104), (140, 48, 40)),
+    "anemo": ((120, 214, 184), (36, 112, 104)),
+    "electro": ((190, 140, 236), (84, 48, 148)),
+    "cryo": ((160, 220, 244), (64, 126, 180)),
+    "geo": ((240, 196, 108), (144, 100, 40)),
+    "dendro": ((164, 214, 108), (64, 126, 52)),
+}
+_CARD_CACHE = {}
+
+
+def _card_shapes(cw, ch):
+    """يرجع (إطار البطاقة RGBA, قناع المنطقة الداخلية L) بمقاس cw x ch"""
+    key = (cw, ch)
+    if key in _CARD_CACHE:
+        return _CARD_CACHE[key]
+    from PIL import Image, ImageDraw
+
+    S = 3
+    s = cw / 439.0
+    W, Hh = cw * S, ch * S
+
+    def rr(d, inset, r, fill):
+        i = inset * s * S
+        d.rounded_rectangle((i, i, W - 1 - i, Hh - 1 - i), radius=r * s * S, fill=fill)
+
+    fr = Image.new("RGBA", (W, Hh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(fr)
+    rr(d, 0, 17, (250, 250, 253, 255))  # الحد الأبيض
+    rr(d, 6, 11, (171, 167, 155, 255))  # الرمادي (يبان في الزوايا)
+    rr(d, 6, 80, (250, 250, 253, 255))  # حلقة اللوحة الداخلية
+    rr(d, 9, 76, (0, 0, 0, 0))  # فتحة الصورة
+    for cx, cy in (
+        (26 * s, 27 * s),
+        (cw - 26 * s, 27 * s),
+        (26 * s, ch - 27 * s),
+        (cw - 26 * s, ch - 27 * s),
+    ):
+        R = 11 * s * S
+        pts = []
+        for k in range(8):
+            a = math.radians(-90 + 45 * k)
+            r = R if k % 2 == 0 else R * 0.3
+            pts.append((cx * S + r * math.cos(a), cy * S + r * math.sin(a)))
+        d.polygon(pts, fill=(238, 228, 198, 255))
+    fr = fr.resize((cw, ch), Image.LANCZOS)
+
+    mk = Image.new("L", (W, Hh), 0)
+    rr(ImageDraw.Draw(mk), 8, 77, 255)  # أكبر شوي من الفتحة عشان ما يبقى فراغ
+    mk = mk.resize((cw, ch), Image.LANCZOS)
+    _CARD_CACHE[key] = (fr, mk)
+    return fr, mk
+
+
+def _draw_char_card(canvas, box, portrait, kind, frame_bytes=None):
+    from PIL import Image, ImageDraw, ImageFilter
+
+    x0, y0, x1, y1 = box
+    cw, ch = x1 - x0, y1 - y0
+    # ظل البطاقة
+    sh = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(sh).rounded_rectangle((x0, y0 + 6, x1, y1 + 6), radius=18, fill=(0, 0, 0, 150))
+    canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(8)))
+
+    c_mid, c_edge = _CARD_BG.get(kind, ((170, 160, 225), (56, 46, 120)))
+    g = Image.radial_gradient("L").resize((cw, ch))
+    bg = Image.composite(
+        Image.new("RGBA", (cw, ch), c_edge + (255,)),
+        Image.new("RGBA", (cw, ch), c_mid + (255,)),
+        g,
+    )
+    if portrait is not None:
+        p = portrait
+        try:
+            if p.getchannel("A").getextrema()[0] < 250:  # فيه شفافية: نشيل الفراغ حولها
+                bb = p.getchannel("A").getbbox()
+                if bb:
+                    p = p.crop(bb)
+        except Exception:
+            pass
+        sc = max(cw / p.width, ch / p.height)
+        nw, nh = int(p.width * sc) + 1, int(p.height * sc) + 1
+        p = p.resize((nw, nh), Image.LANCZOS)
+        left, top = (nw - cw) // 2, int((nh - ch) * 0.2)
+        bg.alpha_composite(p.crop((left, top, left + cw, top + ch)))
+    # تعتيم تحت عشان الاسم يبان
+    SH = 250
+    shade = Image.new("RGBA", (cw, SH))
+    sd = ImageDraw.Draw(shade)
+    for y in range(SH):
+        sd.line([(0, y), (cw, y)], fill=(12, 8, 38, int(225 * (y / SH) ** 1.3)))
+    bg.alpha_composite(shade, (0, ch - SH))
+
+    fr, mk = _card_shapes(cw, ch)
+    custom = None
+    if frame_bytes:
+        try:
+            custom = Image.open(io.BytesIO(frame_bytes)).convert("RGBA").resize((cw, ch), Image.LANCZOS)
+            mk = Image.new("L", (cw, ch), 0)
+            ImageDraw.Draw(mk).rounded_rectangle((4, 4, cw - 5, ch - 5), radius=20, fill=255)
+        except Exception:
+            log.exception("custom frame failed")
+            custom = None
+    layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    layer.paste(bg, (0, 0), mk)
+    canvas.alpha_composite(layer, (x0, y0))
+    canvas.alpha_composite(custom or fr, (x0, y0))
+
+
 # مقاس البطاقة النهائي (عرض × ارتفاع)
 CARD_W, CARD_H = 1462, 609
 
@@ -956,6 +1067,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
 
     # أعمدة التخطيط
     SPLASH_W = 400  # عرض صورة الشخصية
+    CARD_BOX = (6, 64, SPLASH_W - 6, H - 16)  # مكان البطاقة (388 × 529)
     ST_X0, ST_X1 = 410, 800  # لوحة الإحصائيات
     RX0, RX1 = 815, 1442  # لوحات السلاح والآرتيفاكتس
 
@@ -1068,31 +1180,8 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
         fgd.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(140, 120, 200, int(a * 1.2)))
     canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(28)))
 
-    # ---------- صورة الشخصية (السبلاش) ----------
-    if splash is not None:
-        bb = splash.getchannel("A").getbbox()  # نشيل الفراغ الشفاف حول الرسمة
-        if bb:
-            splash = splash.crop(bb)
-        box_w, box_h = SPLASH_W - 24, H - 150 - 70
-        sc = min(box_w / splash.width, box_h / splash.height)
-        cw_ = max(1, int(splash.width * sc))
-        ch_ = max(1, int(splash.height * sc))
-        chibi = splash.resize((cw_, ch_), Image.LANCZOS)
-        cx_ = (SPLASH_W - cw_) // 2
-        cy_ = 70 + (box_h - ch_)  # ملصوقة بأسفل المنطقة، واقفة على الأرضية
-        halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(halo).ellipse(
-            (cx_ - 20, cy_ + ch_ - 70, cx_ + cw_ + 20, cy_ + ch_ + 25),
-            fill=TH + (95,),
-        )
-        canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(22)))
-        canvas.alpha_composite(chibi, (cx_, cy_))
-    SH = 200
-    shade = Image.new("RGBA", (SPLASH_W, SH))
-    sd = ImageDraw.Draw(shade)
-    for y in range(SH):
-        sd.line([(0, y), (SPLASH_W, y)], fill=(12, 8, 38, int(235 * (y / SH) ** 1.2)))
-    canvas.alpha_composite(shade, (0, H - SH))
+    # ---------- بطاقة الشخصية ----------
+    _draw_char_card(canvas, CARD_BOX, splash, kind_el, frame)
 
     # ---------- لوحات زجاجية ----------
     WP_TOP, WP_BOT = 15, 115
@@ -1105,30 +1194,19 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
         y = ART_TOP + i * (ART_H + ART_GAP)
         _glass2(canvas, od, (RX0, y, RX1, y + ART_H), 16)
     canvas.alpha_composite(outlines)
-    drawn = False
-    if frame:
-        try:
-            fi = Image.open(io.BytesIO(frame)).convert("RGBA")
-            fi = fi.resize((SPLASH_W - 2, H - 8), Image.LANCZOS)
-            canvas.alpha_composite(fi, (4, 4))
-            drawn = True
-        except Exception:
-            log.exception("custom frame failed")
-    if not drawn:
-        _theme_frame(canvas, (4, 4, SPLASH_W + 2, H - 4), kind_el, TH)
     d = ImageDraw.Draw(canvas)
 
     # ---------- الاسم + الترتيب ----------
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
     cons = len(avatar.get("talentIdList") or [])
-    ny = H - 112
+    ny = H - 150
     if rank:
         rf = _font(21, "xbold")
         rw_ = int(d.textlength(rank, font=rf))
         pill = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         pd = ImageDraw.Draw(pill)
         pd.rounded_rectangle(
-            (24, ny - 50, 24 + rw_ + 34, ny - 12),
+            (36, ny - 50, 36 + rw_ + 34, ny - 12),
             radius=19,
             fill=(60, 44, 10, 215),
             outline=(255, 214, 120, 255),
@@ -1136,12 +1214,12 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
         )
         canvas.alpha_composite(pill)
         d = ImageDraw.Draw(canvas)
-        txt(d, (41, ny - 31), rank, rf, GOLD, "lm")
-    txt(d, (24, ny), name, fit(d, name, 50, 360, 24, "xbold"), WHITE, stroke=2)
+        txt(d, (53, ny - 31), rank, rf, GOLD, "lm")
+    txt(d, (36, ny), name, fit(d, name, 50, 330, 24, "xbold"), WHITE, stroke=2)
     lf = _font(26, "semi")
-    txt(d, (26, ny + 62), f"Lv. {lvl}", lf, GOLD, stroke=2)
+    txt(d, (38, ny + 62), f"Lv. {lvl}", lf, GOLD, stroke=2)
     lw = d.textlength(f"Lv. {lvl}", font=lf)
-    txt(d, (26 + lw + 22, ny + 62), f"C{cons}", lf, GOLD, stroke=2)
+    txt(d, (38 + lw + 22, ny + 62), f"C{cons}", lf, GOLD, stroke=2)
 
     # ---------- الحقوق ----------
     cf = _font(24, "semi")
@@ -1338,6 +1416,14 @@ async def fetch_rank(uid, aid):
         return None
 
 
+async def _fetch_first(cands):
+    for c in cands:
+        got = await _fetch_icons([c])
+        if got and got[0] is not None:
+            return got[0]
+    return None
+
+
 async def _generate_own(uid, aid):
     await load_store()
     if char_name(aid).startswith("Character "):
@@ -1354,18 +1440,18 @@ async def _generate_own(uid, aid):
     # سبلاش مخصص من الأدمن؟ إذا موجود ما نحمّل سبلاش من Enka
     custom_splash = (_custom.get(str(aid)) or {}).get("splash")
     side = ((_store["chars"] or {}).get(str(aid)) or {}).get("SideIconName")
-    if custom_splash:
-        splash_icon = None
-    elif side:
-        splash_icon = side  # أيقونة التشيبي الرسمية (UI_AvatarIcon_Side_*)
-    else:
-        splash_icon = None
+    cands = []
+    if not custom_splash and side:
+        base = side.replace("UI_AvatarIcon_Side_", "UI_AvatarIcon_")
+        cands = [base + "_Card", base, side]  # كارد اللعبة، ثم الأيقونة، ثم الجانبية
 
     weapon, arts = split_equipment(avatar)
-    icons = [splash_icon, (weapon or {}).get("flat", {}).get("icon")]
+    icons = [(weapon or {}).get("flat", {}).get("icon")]
     icons += [(x.get("flat") or {}).get("icon") for x in arts]
-    imgs, rank = await asyncio.gather(_fetch_icons(icons), fetch_rank(uid, aid))
-    imgs = list(imgs)
+    rest, rank, portrait = await asyncio.gather(
+        _fetch_icons(icons), fetch_rank(uid, aid), _fetch_first(cands)
+    )
+    imgs = [portrait] + list(rest)
     if custom_splash:
         from PIL import Image
 
@@ -2144,7 +2230,7 @@ def edit_status(aid):
         f"⚙️ {char_name(aid)}  ({aid})\n\n"
         f"العنصر: {EL_AR.get(char_element(aid), 'تلقائي')}\n"
         f"صورة تشيبي مخصصة: {'✅' if c.get('splash') else '❌ (الأيقونة الرسمية)'}\n"
-        f"إطار مخصص: {'✅' if c.get('frame') else '❌ (إطار العنصر)'}"
+        f"إطار مخصص: {'✅' if c.get('frame') else '❌ (بطاقة اللعبة)'}"
     )
 
 
@@ -2362,7 +2448,7 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
             flow("e_frame", aid)
             await ctx.bot.send_message(
                 chat_id,
-                "أرسل صورة الإطار: PNG شفاف مقاسه 398×601 (يغطي لوحة الشخصية اليسار، "
+                "أرسل صورة الإطار: PNG شفاف مقاسه 388×529 (يستبدل بطاقة اللعبة، "
                 "ويتمدد تلقائيا لو مقاسه غير)." + CANCEL_HINT,
             )
         elif act == "elem":
@@ -2372,7 +2458,7 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
         elif act == "rmframe":
             await asyncio.to_thread(clear_custom_field, aid, "frame")
             _cards_cache.clear()
-            await ctx.bot.send_message(chat_id, "تم حذف الإطار المخصص ✅ (رجع إطار العنصر)")
+            await ctx.bot.send_message(chat_id, "تم حذف الإطار المخصص ✅ (رجعت بطاقة اللعبة)")
         elif act == "rmall":
             await asyncio.to_thread(delete_custom, aid)
             _cards_cache.clear()
