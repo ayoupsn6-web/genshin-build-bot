@@ -57,6 +57,12 @@ EXTRA_NAMES = {}
 # أسماء يدوية لأسلحة جديدة: رقم السلاح -> الاسم
 EXTRA_WEAPONS = {}
 _last_force = [0.0]
+HAKUSH_CHARS_URL = "https://api.hakush.in/gi/data/character.json"
+# شخصيات جديدة ما وصلت للمصادر بعد: رقم -> الاسم/العنصر/أسماء محتملة للأيقونة.
+# تقدر تضيف سطر جديد هنا لأي شخصية تنزل مع التحديث.
+BUILTIN_CHARS = {
+    "10000149": {"name": "Anastasya", "element": "Ice", "icons": ["Anastasya", "Tsaritsa"]},
+}
 
 # تعديلات الأدمن: رقم الشخصية -> {"name": ..., "splash": bytes}
 _custom = {}
@@ -269,6 +275,7 @@ _store = {
     "names": {},
     "weapons": {},
     "elements": {},
+    "hk": {},
     "ts": 0.0,
 }
 
@@ -296,6 +303,33 @@ async def _yatta_items(client, url):
         return {}
 
 
+async def _hakush_chars(client):
+    """مصدر Hakush (يحدّث بسرعة حتى للشخصيات الجديدة): رقم -> اسم/أيقونة/عنصر. إذا فشل نكمل عادي."""
+    try:
+        r = await client.get(HAKUSH_CHARS_URL)
+        r.raise_for_status()
+        data = r.json()
+    except Exception:
+        log.warning("hakush failed", exc_info=True)
+        return {}
+    out = {}
+    if not isinstance(data, dict):
+        return out
+    for k, v in data.items():
+        if not str(k).isdigit() or not isinstance(v, dict):
+            continue
+        name = v.get("EN") or v.get("en") or v.get("name")
+        icon = v.get("icon") or ""
+        el = _EL_NORM.get(str(v.get("element") or "").strip().lower())
+        if isinstance(name, str) or icon or el:
+            out[str(k)] = {
+                "name": name if isinstance(name, str) else None,
+                "icon": icon if isinstance(icon, str) else "",
+                "element": el,
+            }
+    return out
+
+
 async def load_store(force=False):
     def fresh():
         return _store["chars"] is not None and time.time() - _store["ts"] < STORE_TTL
@@ -321,6 +355,7 @@ async def load_store(force=False):
                 loc = r.json().get("en", {})
                 avatars = await _yatta_items(client, EXTRA_AVATARS_URL)
                 weapons = await _yatta_items(client, WEAPONS_URL)
+                hk = await _hakush_chars(client)
                 pfps = {}
                 try:
                     r = await client.get(STORE_BASE + "pfps.json")
@@ -364,6 +399,7 @@ async def load_store(force=False):
             names=names,
             weapons=weapons,
             elements=elements,
+            hk=hk,
             ts=time.time(),
         )
 
@@ -387,6 +423,12 @@ def char_name(avatar_id):
     n = (_store["names"] or {}).get(k)
     if n:
         return n
+    n = ((_store["hk"] or {}).get(k) or {}).get("name")
+    if n:
+        return n
+    n = (BUILTIN_CHARS.get(k) or {}).get("name")
+    if n:
+        return n
     return f"Character {avatar_id}"
 
 
@@ -396,8 +438,11 @@ def char_element(aid):
     el = (_custom.get(k) or {}).get("element")
     if el:
         return el
-    return ((_store["chars"] or {}).get(k) or {}).get("Element") or (
-        (_store["elements"] or {}).get(k)
+    return (
+        ((_store["chars"] or {}).get(k) or {}).get("Element")
+        or (_store["elements"] or {}).get(k)
+        or ((_store["hk"] or {}).get(k) or {}).get("element")
+        or (BUILTIN_CHARS.get(k) or {}).get("element")
     )
 
 
@@ -598,22 +643,36 @@ EXTRA_CARD_HOSTS = (
 )
 
 
-def _icon_base(aid):
-    """اسم أيقونة الشخصية بدون _Card، مثل UI_AvatarIcon_Ayaka (من Enka أو yatta)"""
-    side = ((_store["chars"] or {}).get(str(aid)) or {}).get("SideIconName")
+def _icon_bases(aid):
+    """كل أسماء الأيقونة المحتملة للشخصية (بدون _Card)، مثل UI_AvatarIcon_Ayaka"""
+    k = str(aid)
+    bases = []
+    side = ((_store["chars"] or {}).get(k) or {}).get("SideIconName")
     if side and side.startswith("UI_AvatarIcon_Side_"):
-        return side.replace("UI_AvatarIcon_Side_", "UI_AvatarIcon_")
-    return None
+        bases.append(side.replace("UI_AvatarIcon_Side_", "UI_AvatarIcon_"))
+    hk_icon = ((_store["hk"] or {}).get(k) or {}).get("icon")
+    if hk_icon and hk_icon.startswith("UI_AvatarIcon_"):
+        bases.append(hk_icon)
+    for g in (BUILTIN_CHARS.get(k) or {}).get("icons", []):
+        bases.append("UI_AvatarIcon_" + g)
+    n = char_name(k)
+    if not n.startswith("Character "):
+        bases.append("UI_AvatarIcon_" + re.sub(r"[^A-Za-z0-9]", "", n))
+    seen, out = set(), []
+    for b in bases:
+        if b not in seen:
+            seen.add(b)
+            out.append(b)
+    return out
 
 
 def card_url_candidates(aid):
-    """كل الروابط الممكنة لكارد الشخصية، بالترتيب: كارد اللعبة ثم الأيقونة"""
-    base = _icon_base(aid)
-    if not base:
-        return []
-    urls = [ENKA_UI.format(icon=base + "_Card"), ENKA_UI.format(icon=base)]
-    for host in EXTRA_CARD_HOSTS:
-        urls += [host.format(n=base + "_Card"), host.format(n=base)]
+    """كل الروابط الممكنة لكارد الشخصية: كارد اللعبة أول، بعدين الأيقونة، من كل المصادر"""
+    urls = []
+    for base in _icon_bases(aid):
+        urls += [ENKA_UI.format(icon=base + "_Card"), ENKA_UI.format(icon=base)]
+        for host in EXTRA_CARD_HOSTS:
+            urls += [host.format(n=base + "_Card"), host.format(n=base)]
     return urls
 
 
@@ -1565,7 +1624,7 @@ async def _generate_own(uid, aid):
         _fetch_icons(icons), fetch_rank(uid, aid), _fetch_first(cands)
     )
     if portrait is None and not custom_splash:  # شخصية جديدة: نجرب مصادر إضافية للكارد
-        portrait, _ = await _fetch_first_url(card_url_candidates(aid)[2:])
+        portrait, _ = await _fetch_first_url(card_url_candidates(aid))
     bg = (_custom.get(str(aid)) or {}).get("bg")
     imgs = [portrait] + list(rest)
     if custom_splash:
@@ -2363,7 +2422,7 @@ def edit_markup(aid, owner):
         [
             [b("✏️ الاسم", "name"), b("🖼 صورة التشيبي", "chibi")],
             [b("🎨 العنصر", "elem"), b("🖌 صورة الإطار", "frame")],
-            [b("🌈 لون الخلفية", "bg")],
+            [b("🌈 لون الخلفية", "bg"), b("🔄 جلب تلقائي", "auto")],
             [b("👁 معاينة", "prev"), b("🧹 حذف الإطار المخصص", "rmframe")],
             [b("🗑 حذف كل تعديلات الشخصية", "rmall")],
             [InlineKeyboardButton("🔙 اللوحة", callback_data=f"pn:home:{owner}")],
@@ -2562,6 +2621,7 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
             await asyncio.to_thread(clear_custom_field, aid, "element")
         elif el in EL_AR:
             await asyncio.to_thread(save_custom, aid, None, None, el)
+            await asyncio.to_thread(clear_custom_field, aid, "bg")  # الخلفية تتبع العنصر
         _cards_cache.clear()
         st = ctx.user_data.get("flow") or {}
         if st.get("step") == "n_elem" and str(st.get("aid")) == str(aid):
@@ -2594,6 +2654,27 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
                 "🌈 اختر لون الخلفية اللي تظهر ورا صورة الشخصية (على حسب العنصر):",
                 reply_markup=bg_markup(aid, owner),
             )
+        elif act == "auto":
+            wait = await ctx.bot.send_message(chat_id, "⏳ جاري الجلب من المصادر...")
+            try:
+                r = await auto_setup_char(aid)
+                lines = [
+                    f"✅ الاسم: {r['name']}" if r["name"] else "❌ الاسم ما لقيته → اضغط ✏️ الاسم وأرسله",
+                    f"✅ العنصر: {EL_AR.get(r['element'], r['element'])}" if r["element"]
+                    else "❌ العنصر ما لقيته → اضغط 🎨 العنصر واختاره",
+                    "✅ الكارد: انجلب وانحفظ" if r["card"]
+                    else "❌ الكارد ما لقيته → اضغط 🖼 صورة التشيبي أو 🖌 صورة الإطار وأرسله يدوي",
+                ]
+                await ctx.bot.send_message(chat_id, "\n".join(lines))
+            except Exception:
+                log.exception("auto setup failed")
+                await ctx.bot.send_message(chat_id, "ما قدرت أجلب البيانات. جرب بعد شوي أو سوّها يدوي.")
+            finally:
+                try:
+                    await wait.delete()
+                except Exception:
+                    pass
+            await send_edit_menu(ctx.bot, chat_id, aid, owner)
         elif act == "name":
             flow("e_name", aid)
             await ctx.bot.send_message(chat_id, "أرسل الاسم الجديد." + CANCEL_HINT)
@@ -2633,6 +2714,29 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
                     await wait.delete()
                 except Exception:
                     pass
+
+
+async def auto_setup_char(aid, force=True):
+    """يجيب اسم/عنصر/كارد الشخصية من كل المصادر ويحفظ الكارد لو لقيه. يرجع نتيجة كل جزء."""
+    if force:
+        _last_force[0] = 0.0
+    await load_store(force=True)
+    res = {"name": None, "element": char_element(aid), "card": False}
+    n = char_name(aid)
+    if not n.startswith("Character "):
+        res["name"] = n
+    c = _custom.get(aid) or {}
+    if c.get("splash"):
+        res["card"] = True
+        return res
+    img, raw = await _fetch_first_url(card_url_candidates(aid))
+    if img is not None:
+        buf = io.BytesIO()
+        img.save(buf, "PNG", optimize=True)
+        await asyncio.to_thread(save_custom, aid, None, buf.getvalue())
+        res["card"] = True
+    _cards_cache.clear()
+    return res
 
 
 # ----------------------------------------------------------------------
