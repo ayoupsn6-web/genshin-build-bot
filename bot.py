@@ -122,7 +122,10 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS replies ("
         "word TEXT PRIMARY KEY, kind TEXT NOT NULL, file_id TEXT, body TEXT)"
     )
-    for col, typ in (("element", "TEXT"), ("frame", blob)):
+    db_run(
+        "CREATE TABLE IF NOT EXISTS seen_chars (avatar_id TEXT PRIMARY KEY)"
+    )
+    for col, typ in (("element", "TEXT"), ("frame", blob), ("bg", "TEXT")):
         try:
             ine = "IF NOT EXISTS " if USE_PG else ""
             db_run(f"ALTER TABLE custom_chars ADD COLUMN {ine}{col} {typ}")
@@ -150,24 +153,25 @@ def load_custom():
     conn = _connect()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT avatar_id, name, splash, element, frame FROM custom_chars")
+        cur.execute("SELECT avatar_id, name, splash, element, frame, bg FROM custom_chars")
         rows = cur.fetchall()
     finally:
         conn.close()
     _custom.clear()
-    for aid, name, sp, el, fr in rows:
+    for aid, name, sp, el, fr, bg in rows:
         _custom[aid] = {
             "name": name,
             "splash": bytes(sp) if sp else None,
             "element": el,
             "frame": bytes(fr) if fr else None,
+            "bg": bg,
         }
 
 
-def save_custom(aid, name=None, splash=None, element=None, frame=None):
+def save_custom(aid, name=None, splash=None, element=None, frame=None, bg=None):
     """يحفظ الحقول اللي تمررها فقط، والباقي يبقى على حاله."""
     cur = dict(_custom.get(aid) or {})
-    for k in ("name", "splash", "element", "frame"):
+    for k in ("name", "splash", "element", "frame", "bg"):
         cur.setdefault(k, None)
     if name is not None:
         cur["name"] = name
@@ -177,21 +181,36 @@ def save_custom(aid, name=None, splash=None, element=None, frame=None):
         cur["element"] = element
     if frame is not None:
         cur["frame"] = frame
+    if bg is not None:
+        cur["bg"] = bg
     db_run(
-        f"INSERT INTO custom_chars (avatar_id, name, splash, element, frame) "
-        f"VALUES ({PH}, {PH}, {PH}, {PH}, {PH}) "
+        f"INSERT INTO custom_chars (avatar_id, name, splash, element, frame, bg) "
+        f"VALUES ({PH}, {PH}, {PH}, {PH}, {PH}, {PH}) "
         "ON CONFLICT (avatar_id) DO UPDATE SET name = excluded.name, "
-        "splash = excluded.splash, element = excluded.element, frame = excluded.frame",
-        (aid, cur["name"], cur["splash"], cur["element"], cur["frame"]),
+        "splash = excluded.splash, element = excluded.element, frame = excluded.frame, "
+        "bg = excluded.bg",
+        (aid, cur["name"], cur["splash"], cur["element"], cur["frame"], cur["bg"]),
     )
     _custom[aid] = cur
 
 
 def clear_custom_field(aid, field):
-    assert field in ("name", "splash", "element", "frame")
+    assert field in ("name", "splash", "element", "frame", "bg")
     db_run(f"UPDATE custom_chars SET {field} = NULL WHERE avatar_id = {PH}", (aid,))
     if aid in _custom:
         _custom[aid][field] = None
+
+
+def seen_ids():
+    return {r[0] for r in db_all("SELECT avatar_id FROM seen_chars")}
+
+
+def mark_seen(ids):
+    for i in ids:
+        if USE_PG:
+            db_run(f"INSERT INTO seen_chars (avatar_id) VALUES ({PH}) ON CONFLICT DO NOTHING", (i,))
+        else:
+            db_run(f"INSERT OR IGNORE INTO seen_chars (avatar_id) VALUES ({PH})", (i,))
 
 
 def delete_custom(aid):
@@ -249,7 +268,16 @@ _store = {
     "pfps": None,
     "names": {},
     "weapons": {},
+    "elements": {},
     "ts": 0.0,
+}
+
+# أسماء العناصر عند yatta/غيره -> اسم Enka
+_EL_NORM = {
+    "fire": "Fire", "pyro": "Fire", "water": "Water", "hydro": "Water",
+    "wind": "Wind", "anemo": "Wind", "electric": "Electric", "electro": "Electric",
+    "ice": "Ice", "cryo": "Ice", "rock": "Rock", "geo": "Rock",
+    "grass": "Grass", "dendro": "Grass",
 }
 _store_lock = asyncio.Lock()
 _profile_cache = {}
@@ -307,11 +335,15 @@ async def load_store(force=False):
             return  # نبقى على القديم
 
         names = {}
+        elements = {}
         for aid, info in avatars.items():
             if not isinstance(info, dict):
                 continue
             if info.get("name"):
                 names[str(aid)] = info["name"]
+            el = _EL_NORM.get(str(info.get("element") or "").strip().lower())
+            if el:
+                elements[str(aid)] = el
             icon = info.get("icon") or ""
             if str(aid) not in chars and icon.startswith("UI_AvatarIcon_"):
                 chars[str(aid)] = {
@@ -331,6 +363,7 @@ async def load_store(force=False):
             pfps=pfps,
             names=names,
             weapons=weapons,
+            elements=elements,
             ts=time.time(),
         )
 
@@ -363,7 +396,9 @@ def char_element(aid):
     el = (_custom.get(k) or {}).get("element")
     if el:
         return el
-    return ((_store["chars"] or {}).get(k) or {}).get("Element")
+    return ((_store["chars"] or {}).get(k) or {}).get("Element") or (
+        (_store["elements"] or {}).get(k)
+    )
 
 
 def weapon_name(item):
@@ -555,6 +590,84 @@ async def _fetch_icons(icons):
             return None
 
         return await asyncio.gather(*[one(i) for i in icons])
+
+
+EXTRA_CARD_HOSTS = (
+    "https://gi.yatta.moe/assets/UI/{n}.png",
+    "https://api.hakush.in/gi/UI/{n}.webp",
+)
+
+
+def _icon_base(aid):
+    """اسم أيقونة الشخصية بدون _Card، مثل UI_AvatarIcon_Ayaka (من Enka أو yatta)"""
+    side = ((_store["chars"] or {}).get(str(aid)) or {}).get("SideIconName")
+    if side and side.startswith("UI_AvatarIcon_Side_"):
+        return side.replace("UI_AvatarIcon_Side_", "UI_AvatarIcon_")
+    return None
+
+
+def card_url_candidates(aid):
+    """كل الروابط الممكنة لكارد الشخصية، بالترتيب: كارد اللعبة ثم الأيقونة"""
+    base = _icon_base(aid)
+    if not base:
+        return []
+    urls = [ENKA_UI.format(icon=base + "_Card"), ENKA_UI.format(icon=base)]
+    for host in EXTRA_CARD_HOSTS:
+        urls += [host.format(n=base + "_Card"), host.format(n=base)]
+    return urls
+
+
+async def _fetch_first_url(urls):
+    """يرجع (صورة PIL, bytes) لأول رابط يشتغل، أو (None, None)"""
+    from PIL import Image
+
+    async with httpx.AsyncClient(
+        timeout=25, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+    ) as client:
+        for u in urls:
+            try:
+                r = await client.get(u)
+                if r.status_code == 200 and r.content:
+                    img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+                    if min(img.size) >= 64:
+                        return img, r.content
+            except Exception:
+                log.warning("card url failed: %s", u)
+    return None, None
+
+
+def strip_black_bg(img, thresh=34):
+    """يشيل الخلفية السودا المصمتة (المتصلة بحواف الصورة) ويخليها شفافة،
+    عشان يبان لون العنصر من ورا. الأسود اللي داخل الصورة ما يتأثر."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    img = img.convert("RGBA")
+    w, h = img.size
+    try:
+        if img.getchannel("A").getextrema()[0] < 250:
+            return img  # فيها شفافية أصلا
+        rgb = img.convert("RGB")
+        corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+        if not all(max(rgb.getpixel(c)) < thresh for c in corners):
+            return img  # الخلفية مو سودا
+        mark = (255, 0, 255)
+        for c in corners:
+            if rgb.getpixel(c) != mark:
+                ImageDraw.floodfill(rgb, c, mark, thresh=thresh)
+        r, g, b = rgb.split()
+        m = ImageChops.multiply(
+            ImageChops.multiply(
+                r.point(lambda v: 255 if v == 255 else 0),
+                g.point(lambda v: 255 if v == 0 else 0),
+            ),
+            b.point(lambda v: 255 if v == 255 else 0),
+        )
+        m = m.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(0.7))
+        a = ImageChops.subtract(img.getchannel("A"), m)
+        img.putalpha(a)
+    except Exception:
+        log.exception("strip_black_bg failed")
+    return img
 
 
 CREDIT = "genshin3rp"
@@ -1041,7 +1154,7 @@ def _draw_char_card(canvas, box, portrait, kind, frame_bytes=None):
 CARD_W, CARD_H = 1462, 609
 
 
-def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, frame=None):
+def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, frame=None, bg=None):
     """rank: نص جاهز مثل 'TOP 2%' أو None إذا ما في ترتيب"""
     import random
 
@@ -1181,7 +1294,7 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
     canvas.alpha_composite(fog.filter(ImageFilter.GaussianBlur(28)))
 
     # ---------- بطاقة الشخصية ----------
-    _draw_char_card(canvas, CARD_BOX, splash, kind_el, frame)
+    _draw_char_card(canvas, CARD_BOX, splash, _ELEMENTS.get(bg) or kind_el, frame)
 
     # ---------- لوحات زجاجية ----------
     WP_TOP, WP_BOT = 15, 115
@@ -1451,11 +1564,16 @@ async def _generate_own(uid, aid):
     rest, rank, portrait = await asyncio.gather(
         _fetch_icons(icons), fetch_rank(uid, aid), _fetch_first(cands)
     )
+    if portrait is None and not custom_splash:  # شخصية جديدة: نجرب مصادر إضافية للكارد
+        portrait, _ = await _fetch_first_url(card_url_candidates(aid)[2:])
+    bg = (_custom.get(str(aid)) or {}).get("bg")
     imgs = [portrait] + list(rest)
     if custom_splash:
         from PIL import Image
 
         imgs[0] = Image.open(io.BytesIO(custom_splash)).convert("RGBA")
+        if bg != "Black":  # "Black" = خلي الصورة مثل ما هي
+            imgs[0] = strip_black_bg(imgs[0])
     return await asyncio.to_thread(
         _render_own_card,
         avatar,
@@ -1466,6 +1584,7 @@ async def _generate_own(uid, aid):
         rank,
         char_element(aid),
         (_custom.get(str(aid)) or {}).get("frame"),
+        bg,
     )
 
 
@@ -1931,7 +2050,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -1983,7 +2102,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- لوحة الأدمن ----
-    if kind in ("pn", "ed", "eda", "elm"):
+    if kind in ("pn", "ed", "eda", "elm", "bgc"):
         if q.from_user.id not in ADMIN_IDS:
             await q.answer("للأدمن فقط.", show_alert=True)
             return
@@ -2188,6 +2307,7 @@ async def on_splash(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # لوحة تعديل الشخصيات (للأدمن): تعديل الاسم / التشيبي / العنصر / الإطار + إضافة شخصية جديدة
 # ----------------------------------------------------------------------
 CHAR_STEPS = {"e_id", "n_id", "e_name", "n_name", "n_elem", "e_chibi", "n_chibi", "e_frame"}
+BG_LABEL = {"Black": "⬛ أسود (الصورة مثل ما هي)"}
 EL_AR = {
     "Fire": "🔥 بيرو",
     "Water": "💧 هيدرو",
@@ -2230,7 +2350,8 @@ def edit_status(aid):
         f"⚙️ {char_name(aid)}  ({aid})\n\n"
         f"العنصر: {EL_AR.get(char_element(aid), 'تلقائي')}\n"
         f"صورة تشيبي مخصصة: {'✅' if c.get('splash') else '❌ (الأيقونة الرسمية)'}\n"
-        f"إطار مخصص: {'✅' if c.get('frame') else '❌ (بطاقة اللعبة)'}"
+        f"إطار مخصص: {'✅' if c.get('frame') else '❌ (بطاقة اللعبة)'}\n"
+        f"لون الخلفية: {BG_LABEL.get(c.get('bg')) or EL_AR.get(c.get('bg')) or '🔄 تلقائي (حسب العنصر)'}"
     )
 
 
@@ -2242,6 +2363,7 @@ def edit_markup(aid, owner):
         [
             [b("✏️ الاسم", "name"), b("🖼 صورة التشيبي", "chibi")],
             [b("🎨 العنصر", "elem"), b("🖌 صورة الإطار", "frame")],
+            [b("🌈 لون الخلفية", "bg")],
             [b("👁 معاينة", "prev"), b("🧹 حذف الإطار المخصص", "rmframe")],
             [b("🗑 حذف كل تعديلات الشخصية", "rmall")],
             [InlineKeyboardButton("🔙 اللوحة", callback_data=f"pn:home:{owner}")],
@@ -2260,6 +2382,25 @@ def element_markup(aid, owner):
             ]
         )
     rows.append([InlineKeyboardButton("🔄 تلقائي", callback_data=f"elm:Auto:{aid}:{owner}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def bg_markup(aid, owner):
+    items = list(EL_AR.items())
+    rows = []
+    for i in range(0, len(items), 2):
+        rows.append(
+            [
+                InlineKeyboardButton(lab, callback_data=f"bgc:{el}:{aid}:{owner}")
+                for el, lab in items[i : i + 2]
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 تلقائي (حسب العنصر)", callback_data=f"bgc:Auto:{aid}:{owner}"),
+            InlineKeyboardButton("⬛ أسود", callback_data=f"bgc:Black:{aid}:{owner}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -2434,9 +2575,26 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
             await send_edit_menu(ctx.bot, chat_id, aid, owner)
         return
 
+    if kind == "bgc":
+        el, aid = parts[1], parts[2]
+        if el == "Auto":
+            await asyncio.to_thread(clear_custom_field, aid, "bg")
+        elif el in EL_AR or el == "Black":
+            await asyncio.to_thread(save_custom, aid, None, None, None, None, el)
+        _cards_cache.clear()
+        await ctx.bot.send_message(chat_id, "تم تغيير لون الخلفية ✅ (اضغط 👁 معاينة تشوف النتيجة)")
+        await send_edit_menu(ctx.bot, chat_id, aid, owner)
+        return
+
     if kind == "eda":
         act, aid = parts[1], parts[2]
-        if act == "name":
+        if act == "bg":
+            await ctx.bot.send_message(
+                chat_id,
+                "🌈 اختر لون الخلفية اللي تظهر ورا صورة الشخصية (على حسب العنصر):",
+                reply_markup=bg_markup(aid, owner),
+            )
+        elif act == "name":
             flow("e_name", aid)
             await ctx.bot.send_message(chat_id, "أرسل الاسم الجديد." + CANCEL_HINT)
         elif act == "chibi":
@@ -2475,6 +2633,75 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
                     await wait.delete()
                 except Exception:
                     pass
+
+
+# ----------------------------------------------------------------------
+# مراقبة الشخصيات الجديدة: تنضاف تلقائيا (اسم + عنصر + كارد) وتوصل الأدمن رسالة
+# ----------------------------------------------------------------------
+NEWCHAR_CHECK_MIN = int(os.getenv("NEWCHAR_CHECK_MIN", "30") or 30)
+
+
+async def check_new_chars(bot):
+    await load_store(force=True)
+    ids = {k for k in (_store["chars"] or {}) if k.isdigit()}
+    ids |= {k for k in (_store["names"] or {}) if k.isdigit()}
+    if not ids:
+        return
+    seen = await asyncio.to_thread(seen_ids)
+    if not seen:  # أول تشغيل: نسجل الموجود بدون إزعاج
+        await asyncio.to_thread(mark_seen, ids)
+        return
+    new = sorted(ids - seen)
+    for aid in new[:10]:
+        name = char_name(aid)
+        el = char_element(aid)
+        img, raw = await _fetch_first_url(card_url_candidates(aid))
+        c = _custom.get(aid) or {}
+        if raw and not c.get("splash"):
+            from PIL import Image
+
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            buf = io.BytesIO()
+            im.save(buf, "PNG", optimize=True)
+            await asyncio.to_thread(save_custom, aid, None, buf.getvalue())
+        if el and not (_store["chars"].get(aid) or {}).get("Element") and not c.get("element"):
+            await asyncio.to_thread(save_custom, aid, None, None, el)
+        _cards_cache.clear()
+        cap = (
+            f"🆕 شخصية جديدة انضافت تلقائيا\n\n"
+            f"الاسم: {name}\nالرقم: {aid}\n"
+            f"العنصر: {EL_AR.get(el, 'ما انعرف')}\n"
+            + ("الكارد: ✅ انحفظ تلقائيا" if raw else "الكارد: ❌ ما لقيته، أرسله من زر ⚙️ تعديل")
+        )
+        for admin in ADMIN_IDS:
+            markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⚙️ تعديل", callback_data=f"ed:{aid}:0:{admin}")]]
+            )
+            try:
+                if raw:
+                    await bot.send_photo(admin, photo=raw, caption=cap, reply_markup=markup)
+                else:
+                    await bot.send_message(admin, cap, reply_markup=markup)
+            except Exception:
+                log.warning("notify admin %s failed", admin, exc_info=True)
+        await asyncio.to_thread(mark_seen, [aid])
+    rest = [i for i in new[10:]]
+    if rest:  # الباقي يدخل بدون إشعار منفصل عشان ما نغرق الأدمن
+        await asyncio.to_thread(mark_seen, rest)
+
+
+async def newchar_loop(app):
+    await asyncio.sleep(45)
+    while True:
+        try:
+            await check_new_chars(app.bot)
+        except Exception:
+            log.exception("new char check failed")
+        await asyncio.sleep(max(5, NEWCHAR_CHECK_MIN) * 60)
+
+
+async def post_init(app):
+    app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
 
 
 async def cmd_panel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2519,7 +2746,7 @@ def main():
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS فاضي: أوامر التعديل ما راح تشتغل")
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     # خطوات إضافة/حذف الردود (group=-1 عشان تشتغل قبل باقي الهاندلرز)
     app.add_handler(MessageHandler(filters.ALL, admin_flow), group=-1)
