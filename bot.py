@@ -626,12 +626,14 @@ async def _fetch_icons(icons):
         async def one(icon):
             if not icon:
                 return None
-            try:
-                r = await client.get(ENKA_UI.format(icon=icon))
-                if r.status_code == 200 and r.content:
-                    return Image.open(io.BytesIO(r.content)).convert("RGBA")
-            except Exception:
-                log.exception("icon failed: %s", icon)
+            for attempt in range(3):
+                try:
+                    r = await client.get(ENKA_UI.format(icon=icon))
+                    if r.status_code == 200 and r.content:
+                        return Image.open(io.BytesIO(r.content)).convert("RGBA")
+                except Exception:
+                    log.warning("icon failed (try %s): %s", attempt + 1, icon)
+                await asyncio.sleep(1 + attempt)
             return None
 
         return await asyncio.gather(*[one(i) for i in icons])
@@ -684,14 +686,18 @@ async def _fetch_first_url(urls):
         timeout=25, headers={"User-Agent": USER_AGENT}, follow_redirects=True
     ) as client:
         for u in urls:
-            try:
-                r = await client.get(u)
-                if r.status_code == 200 and r.content:
-                    img = Image.open(io.BytesIO(r.content)).convert("RGBA")
-                    if min(img.size) >= 64:
-                        return img, r.content
-            except Exception:
-                log.warning("card url failed: %s", u)
+            for attempt in range(2):
+                try:
+                    r = await client.get(u)
+                    if r.status_code == 200 and r.content:
+                        img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+                        if min(img.size) >= 64:
+                            return img, r.content
+                    if r.status_code == 404:
+                        break  # الرابط غلط، ما فيه فايدة من التكرار
+                except Exception:
+                    log.warning("card url failed (try %s): %s", attempt + 1, u)
+                await asyncio.sleep(1)
     return None, None
 
 
@@ -2214,7 +2220,16 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             name = char_name(aid)
             sent = False
             try:
-                img = await get_card(uid, aid)
+                img = None
+                for attempt in range(3):  # محاولات تلقائية قبل الملخص النصي
+                    try:
+                        img = await get_card(uid, aid)
+                        break
+                    except Exception:
+                        log.exception("card generation failed (try %s)", attempt + 1)
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(2)
                 if img:
                     markup = None
                     if q.from_user.id in ADMIN_IDS:
