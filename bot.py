@@ -45,6 +45,11 @@ ENKA_UI = "https://enka.network/ui/{icon}.png"
 STORE_BASE = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/"
 EXTRA_AVATARS_URL = "https://gi.yatta.moe/api/v2/en/avatar"
 NAMECARDS_URL = STORE_BASE + "namecards.json"
+# مصادر إضافية لقائمة الأفاتارات (تنحدث أسرع من Enka). إذا واحد وقف يكمل الباقي.
+PFPS_EXTRA_URLS = [
+    "https://gitlab.com/Dimbreath/AnimeGameData/-/raw/master/ExcelBinOutput/ProfilePictureExcelConfigData.json",
+    "https://raw.githubusercontent.com/DGP-Studio/Snap.Metadata/main/Genshin/EN/ProfilePicture.json",
+]
 WEAPONS_URL = "https://gi.yatta.moe/api/v2/en/weapon"
 USER_AGENT = "genshin-build-telegram-bot/1.0"
 
@@ -365,6 +370,21 @@ async def load_store(force=False):
                     pfps = r.json()
                 except Exception:
                     log.exception("pfps.json failed")
+                for src_url in PFPS_EXTRA_URLS:  # مصادر إضافية للأفاتارات الجديدة
+                    try:
+                        r = await client.get(src_url)
+                        r.raise_for_status()
+                        rows = r.json()
+                        if isinstance(rows, dict):
+                            rows = rows.get("data") or list(rows.values())
+                        for row in rows if isinstance(rows, list) else []:
+                            if not isinstance(row, dict):
+                                continue
+                            pid, ic = row.get("id"), row.get("iconPath")
+                            if pid is not None and isinstance(ic, str) and ic:
+                                pfps.setdefault(str(pid), {"iconPath": ic})
+                    except Exception:
+                        log.warning("extra pfps source failed: %s", src_url)
                 namecards = {}
                 try:
                     r = await client.get(NAMECARDS_URL)
@@ -2135,6 +2155,8 @@ def render_profile_card(player, uid, avatar_img=None, bg_img=None):
         av = avatar_img.convert("RGBA").resize((2 * R, 2 * R), Image.LANCZOS)
     else:
         av = Image.new("RGBA", (2 * R, 2 * R), (70, 70, 90, 255))
+        _ch = (str(player.get("nickname") or "?").strip() or "?")[0].upper()
+        ImageDraw.Draw(av).text((R, R), _ch, font=_prof_font(120, _ch), fill=(220, 220, 235, 255), anchor="mm")
     m = Image.new("L", (2 * R * 4, 2 * R * 4), 0)
     ImageDraw.Draw(m).ellipse((0, 0, 2 * R * 4 - 1, 2 * R * 4 - 1), fill=255)
     m = m.resize((2 * R, 2 * R), Image.LANCZOS)
@@ -2172,9 +2194,8 @@ def render_profile_card(player, uid, avatar_img=None, bg_img=None):
 
 
 async def build_profile_image(p, uid):
-    """يجيب النيم كارد والأفاتار ويرسم البطاقة. يرجع bytes أو None"""
-    if not (p.get("nameCardId") or p.get("profilePicture")):
-        return None
+    """يرجع (بطاقة JPEG أو None, صورة الأفاتار PIL أو None).
+    البطاقة ما تنرسم إلا إذا لقينا النيم كارد؛ بدونه نرجع للطريقة القديمة (أفاتار + نص)."""
     nid = str(p.get("nameCardId") or "")
     pp = p.get("profilePicture") or {}
     missing = (
@@ -2183,14 +2204,22 @@ async def build_profile_image(p, uid):
     )
     if missing:  # شي جديد ما وصل للمخزن: نحدّثه (محدود مرة كل 10 دقايق)
         await load_store(force=True)
-    bg, _ = await _fetch_first_url(namecard_candidates(p))
+    bg = None
+    if nid:
+        bg, _ = await _fetch_first_url(namecard_candidates(p))
+        if bg is None:
+            gdb = await _namecard_names_from_gdb(nid)
+            if gdb:
+                bg, _ = await _fetch_first_url(_urls_for_names(gdb))
     av, _ = await _fetch_first_url(pfp_candidates(p))
     if bg is None:
         log.warning("namecard not found for %s (id=%s)", uid, nid)
     if av is None:
         log.warning("avatar not found for %s (%s)", uid, pp)
+    if bg is None:
+        return None, av
     img = await asyncio.to_thread(render_profile_card, p, uid, av, bg)
-    return await asyncio.to_thread(pil_to_jpeg, img)
+    return await asyncio.to_thread(pil_to_jpeg, img), av
 
 
 async def send_account(message, uid, owner_id):
@@ -2239,14 +2268,17 @@ async def send_account(message, uid, owner_id):
     )
     markup = InlineKeyboardMarkup(rows)
 
-    img = None
+    img, av = None, None
     try:
-        img = await build_profile_image(p, uid)
+        img, av = await build_profile_image(p, uid)
     except Exception:
         log.exception("profile card failed")
     if img:
         # الاسم/UID/AR/WL/البايو صارت داخل الصورة، فالكابشن يكفي منه آخر سطر
         caption = caption.rsplit("\n\n", 1)[1] if "\n\n" in caption else caption
+    elif av is not None:
+        # بدون نيم كارد: الشكل القديم (صورة الأفاتار + النص تحتها)
+        img = await asyncio.to_thread(pil_to_jpeg, av)
     else:
         url = pfp_url(p)
         if url:
@@ -2254,6 +2286,7 @@ async def send_account(message, uid, owner_id):
     if img:
         await message.reply_photo(photo=img, caption=caption, reply_markup=markup)
     else:
+        # لا نيم كارد ولا أفاتار: نص فقط
         await message.reply_text(caption, reply_markup=markup)
 
 
@@ -3133,6 +3166,7 @@ def main():
     app.add_handler(CommandHandler("setname", cmd_setname))
     app.add_handler(CommandHandler("delchar", cmd_delchar))
     app.add_handler(CommandHandler("chars", cmd_chars))
+    app.add_handler(CommandHandler("profiledebug", cmd_profiledebug))
     app.add_handler(CommandHandler("addreply", cmd_addreply))
     app.add_handler(CommandHandler("delreply", cmd_delreply))
     app.add_handler(CommandHandler("replies", cmd_replies))
