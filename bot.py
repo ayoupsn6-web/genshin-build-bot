@@ -368,9 +368,8 @@ async def load_store(force=False):
         if not force and fresh():
             return
         if force:
-            if time.time() - _last_force[0] < 600:  # لا تكرر أكثر من مرة كل 10 دقايق
+            if time.time() - _last_force[0] < 120:  # لا تكرر أكثر من مرة كل دقيقتين (بعد نجاح فقط)
                 return
-            _last_force[0] = time.time()
         try:
             async with httpx.AsyncClient(
                 timeout=90, follow_redirects=True, headers={"User-Agent": USER_AGENT}
@@ -401,9 +400,12 @@ async def load_store(force=False):
                         for row in rows if isinstance(rows, list) else []:
                             if not isinstance(row, dict):
                                 continue
-                            pid, ic = row.get("id"), row.get("iconPath")
+                            pid = row.get("id", row.get("Id"))
+                            ic = row.get("iconPath") or row.get("Icon")
                             if pid is not None and isinstance(ic, str) and ic:
-                                pfps.setdefault(str(pid), {"iconPath": ic})
+                                cur = pfps.get(str(pid)) or {}
+                                if not cur.get("iconPath"):  # يعوّض الناقص أو الفاضي
+                                    pfps[str(pid)] = {"iconPath": ic}
                     except Exception:
                         log.warning("extra pfps source failed: %s", src_url)
                 namecards = {}
@@ -454,6 +456,75 @@ async def load_store(force=False):
             hk=hk,
             ts=time.time(),
         )
+        _cards_data_ts[0] = time.time()
+        _last_force[0] = time.time()  # نسجل الوقت بعد النجاح فقط، عشان الفشل/الإلغاء ما يقفل المحاولة
+
+
+_cards_data_ts = [0.0]
+_cards_lock = asyncio.Lock()
+_cards_force_ts = [0.0]
+CARDS_DATA_TTL = 300  # نيم كارد/أفاتار: نتأكد من التحديث كل 5 دقايق كحد أقصى
+
+
+async def refresh_cards_data(force=False):
+    """تحديث خفيف وسريع (نيم كارد + أفاتار فقط) بدون ما نحمّل كل المخزن.
+    ما ينقفل بعد الفشل، ويحافظ على القديم إذا المصدر وقف."""
+    if not force and time.time() - _cards_data_ts[0] < CARDS_DATA_TTL:
+        return
+    async with _cards_lock:
+        if not force and time.time() - _cards_data_ts[0] < CARDS_DATA_TTL:
+            return
+        if force and time.time() - _cards_force_ts[0] < 60:  # الإجباري مرة كل دقيقة بحد أقصى
+            return
+        if force:
+            _cards_force_ts[0] = time.time()
+        got_any = False
+        async with httpx.AsyncClient(
+            timeout=10, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        ) as client:
+            try:
+                r = await client.get(NAMECARDS_URL)
+                r.raise_for_status()
+                data = r.json()
+                if isinstance(data, dict) and data:
+                    merged = dict(_store.get("namecards") or {})
+                    merged.update(data)
+                    _store["namecards"] = merged
+                    got_any = True
+            except Exception:
+                log.warning("namecards refresh failed", exc_info=True)
+            pfps = dict(_store.get("pfps") or {})
+            srcs = [STORE_BASE + "pfps.json"] + list(PFPS_EXTRA_URLS)
+            for i, src_url in enumerate(srcs):
+                try:
+                    r = await client.get(src_url, timeout=8)
+                    r.raise_for_status()
+                    rows = r.json()
+                    if isinstance(rows, dict):
+                        if i == 0:  # Enka: dict رقم -> بيانات
+                            for k, v in rows.items():
+                                if isinstance(v, dict) and v.get("iconPath"):
+                                    pfps[str(k)] = v
+                            got_any = True
+                            continue
+                        rows = rows.get("data") or list(rows.values())
+                    for row in rows if isinstance(rows, list) else []:
+                        if not isinstance(row, dict):
+                            continue
+                        pid = row.get("id", row.get("Id"))
+                        ic = row.get("iconPath") or row.get("Icon")
+                        if pid is not None and isinstance(ic, str) and ic:
+                            if not (pfps.get(str(pid)) or {}).get("iconPath"):
+                                pfps[str(pid)] = {"iconPath": ic}
+                            got_any = True
+                except Exception:
+                    log.warning("pfps source failed: %s", src_url)
+            if pfps:
+                _store["pfps"] = pfps
+        if got_any:
+            _cards_data_ts[0] = time.time()
+        else:
+            _cards_data_ts[0] = time.time() - CARDS_DATA_TTL + 30  # نعيد المحاولة بعد 30 ثانية
 
 
 def char_name(avatar_id):
@@ -558,7 +629,12 @@ async def download(url):
 # ----------------------------------------------------------------------
 # صور البيلد (نرسمها بنفسنا من بيانات Enka، شكل موحد لكل الشخصيات)
 # ----------------------------------------------------------------------
-def pil_to_jpeg(img):
+def pil_to_jpeg(img, bg=(0, 0, 0)):
+    if img.mode in ("RGBA", "LA", "P"):
+        from PIL import Image
+
+        base = Image.new("RGBA", img.size, tuple(bg) + (255,))
+        img = Image.alpha_composite(base, img.convert("RGBA"))
     img = img.convert("RGB")
     if max(img.size) > 4000:
         img.thumbnail((4000, 4000))
@@ -2078,6 +2154,10 @@ def namecard_candidates(player):
     if icon.startswith("UI_NameCardIcon_"):
         base = icon[len("UI_NameCardIcon_"):]
         names += ["UI_NameCardPic_%s_P" % base, "UI_NameCardPic_%s" % base]
+    elif icon.startswith("UI_NameCardPic_"):
+        # الصيغة الحالية في namecards.json: icon هو نفسه اسم صورة البروفايل
+        base = icon[:-2] if icon.endswith("_P") else icon
+        names += [base + "_P", icon, base]
     seen, urls = set(), []
     for n in names:
         if n in seen:
@@ -2213,6 +2293,8 @@ def render_profile_card(player, uid, avatar_img=None, bg_img=None):
     sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ImageDraw.Draw(sh).ellipse((cx - R, cy - R + 6, cx + R, cy + R + 6), fill=(0, 0, 0, 130))
     canvas = Image.alpha_composite(canvas, sh.filter(ImageFilter.GaussianBlur(8)))
+    av_bg = Image.new("RGBA", av.size, (52, 46, 68, 255))
+    av = Image.alpha_composite(av_bg, av)
     canvas.paste(av, (cx - R, cy - R), m)
 
     # بلاطة الـ UID
@@ -2294,6 +2376,37 @@ def _urls_for_names(names):
     return out
 
 
+_BOT = [None]
+_diag_sent = {}
+
+
+async def _profile_diag(p):
+    nid = str(p.get("nameCardId") or "")
+    pp = p.get("profilePicture") or {}
+    nc = (_store.get("namecards") or {}).get(nid)
+    lines = [
+        f"nameCardId: {nid or 'ما جا من Enka'}",
+        f"في namecards.json: {'نعم ' + str(nc)[:160] if nc else 'لا'} (عدد المحفوظ: {len(_store.get('namecards') or {})})",
+        f"profilePicture: {pp}",
+        f"في pfps.json: {'نعم' if str(pp.get('id')) in (_store.get('pfps') or {}) else 'لا'} (عدد المحفوظ: {len(_store.get('pfps') or {})})",
+    ]
+    nurls = namecard_candidates(p) + _urls_for_names(await _namecard_names_from_gdb(nid) if nid else [])
+    groups = [("نيم كارد", nurls), ("أفاتار", pfp_candidates(p))]
+    async with httpx.AsyncClient(
+        timeout=10, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+    ) as client:
+        for title, urls in groups:
+            lines.append(f"\n{title}: {len(urls)} رابط")
+            for u in list(dict.fromkeys(urls))[:8]:
+                try:
+                    r = await client.get(u)
+                    st = r.status_code
+                except Exception as e:
+                    st = type(e).__name__
+                lines.append(f"{st}  {u.split('//', 1)[1][:70]}")
+    return "\n".join(lines)[:3800]
+
+
 async def cmd_profiledebug(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """للأدمن: /profiledebug UID  يوريك ليش النيم كارد/الأفاتار ما طلع"""
     if not _is_admin(upd):
@@ -2304,31 +2417,27 @@ async def cmd_profiledebug(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     await load_store(force=True)
     data = await fetch_player(uid)
-    p = data.get("playerInfo") or {}
-    nid = str(p.get("nameCardId") or "")
-    pp = p.get("profilePicture") or {}
-    nc = (_store.get("namecards") or {}).get(nid)
-    lines = [
-        f"nameCardId: {nid or 'ما جا من Enka'}",
-        f"في namecards.json: {'نعم ' + str(nc)[:160] if nc else 'لا'} (عدد المحفوظ: {len(_store.get('namecards') or {})})",
-        f"profilePicture: {pp}",
-        f"في pfps.json: {'نعم' if str(pp.get('id')) in (_store.get('pfps') or {}) else 'لا'}",
-    ]
-    nurls = namecard_candidates(p) + _urls_for_names(await _namecard_names_from_gdb(nid) if nid else [])
-    groups = [("نيم كارد", nurls), ("أفاتار", pfp_candidates(p))]
-    async with httpx.AsyncClient(
-        timeout=10, headers={"User-Agent": USER_AGENT}, follow_redirects=True
-    ) as client:
-        for title, urls in groups:
-            lines.append(f"\n{title}: {len(urls)} رابط")
-            for u in urls[:8]:
-                try:
-                    r = await client.get(u)
-                    st = r.status_code
-                except Exception as e:
-                    st = type(e).__name__
-                lines.append(f"{st}  {u.split('//', 1)[1][:70]}")
-    await upd.message.reply_text("\n".join(lines)[:3900])
+    await upd.message.reply_text(await _profile_diag(data.get("playerInfo") or {}))
+
+
+async def _report_missing(p, uid, what):
+    """يرسل للأدمن تقرير تلقائي (مرة كل 6 ساعات لكل نيم كارد) إذا ما انلقى النيم كارد أو الأفاتار"""
+    key = (str(p.get("nameCardId")), str((p.get("profilePicture") or {}).get("id")), what)
+    if time.time() - _diag_sent.get(key, 0) < 6 * 3600:
+        return
+    _diag_sent[key] = time.time()
+    bot = _BOT[0]
+    if not bot:
+        return
+    try:
+        text = f"⚠️ ما لقيت {what} للحساب {uid}\n\n" + await _profile_diag(p)
+    except Exception as e:
+        text = f"⚠️ ما لقيت {what} للحساب {uid} (وفشل التشخيص: {e})"
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text[:4000])
+        except Exception:
+            pass
 
 
 async def build_profile_image(p, uid):
@@ -2340,11 +2449,11 @@ async def build_profile_image(p, uid):
         (nid and nid not in (_store.get("namecards") or {}))
         or ("id" in pp and str(pp["id"]) not in (_store.get("pfps") or {}))
     )
-    if missing:  # شي جديد ما وصل للمخزن: نحدّثه (محدود مرة كل 10 دقايق)
-        try:
-            await asyncio.wait_for(load_store(force=True), 15)
-        except Exception:
-            log.warning("store refresh timed out")
+    # تحديث خفيف كل 5 دقايق، وفوري (قوي) إذا نيم كارد/أفاتار جديد ما وصل للمخزن
+    try:
+        await asyncio.wait_for(refresh_cards_data(force=bool(missing)), 25)
+    except Exception:
+        log.warning("cards data refresh timed out/failed")
     bg = None
     if nid:
         bg, _ = await _fetch_first_fast(namecard_candidates(p))
@@ -2355,8 +2464,10 @@ async def build_profile_image(p, uid):
     av, _ = await _fetch_first_fast(pfp_candidates(p))
     if bg is None:
         log.warning("namecard not found for %s (id=%s)", uid, nid)
+        asyncio.create_task(_report_missing(p, uid, "النيم كارد"))
     if av is None:
         log.warning("avatar not found for %s (%s)", uid, pp)
+        asyncio.create_task(_report_missing(p, uid, "الأفاتار"))
     if bg is None:
         return None, av
     img = await asyncio.to_thread(render_profile_card, p, uid, av, bg)
@@ -2419,7 +2530,12 @@ async def send_account(message, uid, owner_id):
         caption = caption.rsplit("\n\n", 1)[1] if "\n\n" in caption else caption
     elif av is not None:
         # بدون نيم كارد: الشكل القديم (صورة الأفاتار + النص تحتها)
-        img = await asyncio.to_thread(pil_to_jpeg, av)
+        def _flat(a):
+            a = a.copy()
+            a.thumbnail((512, 512))
+            return pil_to_jpeg(a, bg=(45, 40, 60))
+
+        img = await asyncio.to_thread(_flat, av)
     else:
         url = pfp_url(p)
         if url:
@@ -3491,6 +3607,7 @@ async def newchar_loop(app):
 
 
 async def post_init(app):
+    _BOT[0] = app.bot
     app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
 
 
