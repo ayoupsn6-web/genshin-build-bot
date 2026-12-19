@@ -2243,6 +2243,94 @@ def render_profile_card(player, uid, avatar_img=None, bg_img=None):
     return canvas
 
 
+GDB_NAMECARD_URL = "https://genshin-db-api.vercel.app/api/v5/namecards?query={q}&resultLanguage=English&queryLanguages=English"
+_gdb_cache = {}
+
+
+async def _namecard_names_from_gdb_raw(nid):
+    """مصدر احتياطي: genshin-db يجيب أسماء ملفات النيم كارد حسب رقمه"""
+    try:
+        async with httpx.AsyncClient(
+            timeout=8, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+        ) as client:
+            r = await client.get(GDB_NAMECARD_URL.format(q=nid))
+            if r.status_code != 200:
+                return []
+            data = r.json()
+    except Exception:
+        log.warning("genshin-db namecard lookup failed", exc_info=True)
+        return []
+    items = data if isinstance(data, list) else [data]
+    names = []
+    for it in items:
+        if not isinstance(it, dict) or str(it.get("id")) != str(nid):
+            continue
+        im = it.get("images") or {}
+        for k in ("filename_background", "filename_banner", "filename_icon"):
+            v = im.get(k)
+            if isinstance(v, str) and v:
+                names.append(v)
+    return names
+
+
+async def _namecard_names_from_gdb(nid):
+    if nid in _gdb_cache:
+        return _gdb_cache[nid]
+    res = await _namecard_names_from_gdb_raw(nid)
+    if res:
+        _gdb_cache[nid] = res
+    return res
+
+
+def _urls_for_names(names):
+    out, seen = [], set()
+    for n in names:
+        if n in seen:
+            continue
+        seen.add(n)
+        out.append(ENKA_UI.format(icon=n))
+        for host in EXTRA_CARD_HOSTS:
+            out.append(host.format(n=n))
+    return out
+
+
+async def cmd_profiledebug(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """للأدمن: /profiledebug UID  يوريك ليش النيم كارد/الأفاتار ما طلع"""
+    if not _is_admin(upd):
+        return
+    uid = (ctx.args[0] if ctx.args else "").strip()
+    if not UID_RE.match(uid):
+        await upd.message.reply_text("اكتب: /profiledebug UID")
+        return
+    await load_store(force=True)
+    data = await fetch_player(uid)
+    p = data.get("playerInfo") or {}
+    nid = str(p.get("nameCardId") or "")
+    pp = p.get("profilePicture") or {}
+    nc = (_store.get("namecards") or {}).get(nid)
+    lines = [
+        f"nameCardId: {nid or 'ما جا من Enka'}",
+        f"في namecards.json: {'نعم ' + str(nc)[:160] if nc else 'لا'} (عدد المحفوظ: {len(_store.get('namecards') or {})})",
+        f"profilePicture: {pp}",
+        f"في pfps.json: {'نعم' if str(pp.get('id')) in (_store.get('pfps') or {}) else 'لا'}",
+    ]
+    nurls = namecard_candidates(p) + _urls_for_names(await _namecard_names_from_gdb(nid) if nid else [])
+    groups = [("نيم كارد", nurls), ("أفاتار", pfp_candidates(p))]
+    async with httpx.AsyncClient(
+        timeout=10, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+    ) as client:
+        for title, urls in groups:
+            lines.append(f"\n{title}: {len(urls)} رابط")
+            for u in urls[:8]:
+                try:
+                    r = await client.get(u)
+                    st = r.status_code
+                except Exception as e:
+                    st = type(e).__name__
+                lines.append(f"{st}  {u.split('//', 1)[1][:70]}")
+    await upd.message.reply_text("\n".join(lines)[:3900])
+
+
 async def build_profile_image(p, uid):
     """يرجع (بطاقة JPEG أو None, صورة الأفاتار PIL أو None).
     البطاقة ما تنرسم إلا إذا لقينا النيم كارد؛ بدونه نرجع للطريقة القديمة (أفاتار + نص)."""
