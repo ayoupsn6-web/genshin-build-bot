@@ -44,6 +44,7 @@ ENKA_URL = "https://enka.network/api/uid/{uid}"
 ENKA_UI = "https://enka.network/ui/{icon}.png"
 STORE_BASE = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/"
 EXTRA_AVATARS_URL = "https://gi.yatta.moe/api/v2/en/avatar"
+NAMECARDS_URL = STORE_BASE + "namecards.json"
 WEAPONS_URL = "https://gi.yatta.moe/api/v2/en/weapon"
 USER_AGENT = "genshin-build-telegram-bot/1.0"
 
@@ -272,6 +273,7 @@ _store = {
     "chars": None,
     "loc": None,
     "pfps": None,
+    "namecards": {},
     "names": {},
     "weapons": {},
     "elements": {},
@@ -363,6 +365,14 @@ async def load_store(force=False):
                     pfps = r.json()
                 except Exception:
                     log.exception("pfps.json failed")
+                namecards = {}
+                try:
+                    r = await client.get(NAMECARDS_URL)
+                    r.raise_for_status()
+                    namecards = r.json()
+                except Exception:
+                    log.exception("namecards.json failed")
+                    namecards = _store.get("namecards") or {}
         except Exception:
             log.exception("store refresh failed")
             if _store["chars"] is None:
@@ -396,6 +406,7 @@ async def load_store(force=False):
             chars=chars,
             loc=loc,
             pfps=pfps,
+            namecards=namecards,
             names=names,
             weapons=weapons,
             elements=elements,
@@ -1969,6 +1980,219 @@ async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
+
+# ----------------------------------------------------------------------
+# بطاقة البروفايل (نيم كارد خلفية + أفاتار + اسم/بايو/AR/WL) بنفس شكل اللعبة
+# ----------------------------------------------------------------------
+PROFILE_W, PROFILE_H = 1280, 598
+_NONLATIN_FONTS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+]
+
+
+def namecard_candidates(player):
+    """روابط النيم كارد المحتملة (نسخة _P هي اللي تنعرض في البروفايل)"""
+    nid = str(player.get("nameCardId") or "")
+    if not nid:
+        return []
+    info = (_store.get("namecards") or {}).get(nid) or {}
+    pics = info.get("picPath") or []
+    if isinstance(pics, str):
+        pics = [pics]
+    names = [p for p in pics if p.endswith("_P")]
+    names += [p for p in pics if not p.endswith("_P") and not p.endswith("_Alpha")]
+    icon = info.get("icon") or ""
+    if icon.startswith("UI_NameCardIcon_"):
+        base = icon[len("UI_NameCardIcon_"):]
+        names += ["UI_NameCardPic_%s_P" % base, "UI_NameCardPic_%s" % base]
+    seen, urls = set(), []
+    for n in names:
+        if n in seen:
+            continue
+        seen.add(n)
+        urls.append(ENKA_UI.format(icon=n))
+        for host in EXTRA_CARD_HOSTS:
+            urls.append(host.format(n=n))
+    return urls
+
+
+def pfp_candidates(player):
+    """روابط الأفاتار المحتملة من كل المصادر"""
+    pp = player.get("profilePicture") or {}
+    icons = []
+    if "id" in pp:
+        ic = ((_store.get("pfps") or {}).get(str(pp["id"])) or {}).get("iconPath")
+        if ic:
+            icons.append(ic)
+        # تشويفة للأفاتارات اللي رقمها هو رقم الشخصية نفسه
+        icons += _icon_bases(pp["id"])
+    if "avatarId" in pp:
+        icons += _icon_bases(pp["avatarId"])
+    seen, urls = set(), []
+    for ic in icons:
+        if ic in seen:
+            continue
+        seen.add(ic)
+        urls.append(ENKA_UI.format(icon=ic))
+        for host in EXTRA_CARD_HOSTS:
+            urls.append(host.format(n=ic))
+    return urls
+
+
+def _prof_font(size, text, weight="bold"):
+    from PIL import ImageFont
+
+    if text and any(ord(c) > 0x24F for c in text):
+        for p in _NONLATIN_FONTS:
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                continue
+    return _font(size, weight)
+
+
+def _shape_text(text):
+    """يرتب العربي (يشبك الحروف + اتجاه اليمين لليسار) إذا المكتبات موجودة"""
+    if not any("\u0600" <= c <= "\u06ff" for c in text):
+        return text
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        return get_display(arabic_reshaper.reshape(text))
+    except Exception:
+        return text
+
+
+def _fit(draw, text, weight, size, max_w, min_size=24):
+    """يصغر الخط لين يركب في العرض، وإذا ما ركب يقص بنقاط"""
+    text = _shape_text(text)
+    while size > min_size:
+        f = _prof_font(size, text, weight)
+        if draw.textlength(text, font=f) <= max_w:
+            return text, f
+        size -= 2
+    f = _prof_font(min_size, text, weight)
+    while len(text) > 1 and draw.textlength(text + "…", font=f) > max_w:
+        text = text[:-1]
+    return text + "…", f
+
+
+def _wrap_bio(draw, text, weight, size, max_w, max_lines=2):
+    words = text.replace("\n", " ").split()
+    lines, cur = [], ""
+    f = _prof_font(size, text, weight)
+    for w in words:
+        t = (cur + " " + w).strip()
+        if draw.textlength(_shape_text(t), font=f) <= max_w or not cur:
+            cur = t
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1].rstrip() + "…"
+    return [_fit(draw, ln, weight, size, max_w, min_size=24) for ln in lines]
+
+
+def render_profile_card(player, uid, avatar_img=None, bg_img=None):
+    from PIL import Image, ImageDraw, ImageFilter
+
+    W, H = PROFILE_W, PROFILE_H
+    if bg_img is not None:
+        k = max(W / bg_img.width, H / bg_img.height)
+        im = bg_img.convert("RGBA").resize(
+            (int(bg_img.width * k) + 1, int(bg_img.height * k) + 1), Image.LANCZOS
+        )
+        l, t = (im.width - W) // 2, (im.height - H) // 2
+        canvas = im.crop((l, t, l + W, t + H))
+    else:  # ما لقينا النيم كارد: خلفية بنية بسيطة
+        canvas = Image.new("RGBA", (W, H), (88, 66, 54, 255))
+        g = Image.linear_gradient("L").resize((H, W)).rotate(90, expand=True).resize((W, H))
+        canvas = Image.composite(
+            Image.new("RGBA", (W, H), (60, 44, 38, 255)), canvas, g.transpose(Image.FLIP_LEFT_RIGHT)
+        )
+
+    cream = (240, 232, 215, 255)
+
+    def shadow_text(xy, txt, font, anchor="lm"):
+        nonlocal canvas
+        sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(sh).text(
+            (xy[0] + 2, xy[1] + 3), txt, font=font, fill=(0, 0, 0, 170), anchor=anchor
+        )
+        canvas = Image.alpha_composite(canvas, sh.filter(ImageFilter.GaussianBlur(2.2)))
+        ImageDraw.Draw(canvas).text(xy, txt, font=font, fill=cream, anchor=anchor)
+
+    # الأفاتار (دائري، بدون إطار)
+    cx, cy, R = 205, 170, 118
+    if avatar_img is not None:
+        av = avatar_img.convert("RGBA").resize((2 * R, 2 * R), Image.LANCZOS)
+    else:
+        av = Image.new("RGBA", (2 * R, 2 * R), (70, 70, 90, 255))
+    m = Image.new("L", (2 * R * 4, 2 * R * 4), 0)
+    ImageDraw.Draw(m).ellipse((0, 0, 2 * R * 4 - 1, 2 * R * 4 - 1), fill=255)
+    m = m.resize((2 * R, 2 * R), Image.LANCZOS)
+    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).ellipse((cx - R, cy - R + 6, cx + R, cy + R + 6), fill=(0, 0, 0, 130))
+    canvas = Image.alpha_composite(canvas, sh.filter(ImageFilter.GaussianBlur(8)))
+    canvas.paste(av, (cx - R, cy - R), m)
+
+    # بلاطة الـ UID
+    d = ImageDraw.Draw(canvas, "RGBA")
+    d.rounded_rectangle((28, 350, 380, 402), radius=26, fill=(40, 38, 52, 205), outline=(150, 150, 170, 200), width=2)
+    d.text((204, 376), "UID %s" % uid, font=_font(34, "medium"), fill=cream, anchor="mm")
+
+    # الاسم والبايو
+    nick = str(player.get("nickname") or "?")
+    txt, f = _fit(d, nick, "bold", 66, 800, 34)
+    shadow_text((415, 100), txt, f)
+    sig = str(player.get("signature") or "").strip()
+    y = 188
+    for txt, f in _wrap_bio(d, sig, "medium", 36, 800) if sig else []:
+        shadow_text((415, y), txt, f)
+        y += 46
+
+    # AR / WL
+    def row(yy, label, val):
+        shadow_text((415, yy), label, _font(44, "bold"))
+        shadow_text((1138, yy), str(val), _font(44, "bold"), "rm")
+        dd = ImageDraw.Draw(canvas, "RGBA")
+        dd.ellipse((1168, yy - 24, 1216, yy + 24), fill=(235, 238, 245, 255))
+        dd.text((1192, yy), "i", font=_font(34, "bold"), fill=(70, 100, 150, 255), anchor="mm")
+
+    row(330, "Adventure Rank", player.get("level", "?"))
+    row(430, "World Level", player.get("worldLevel", "?"))
+    return canvas
+
+
+async def build_profile_image(p, uid):
+    """يجيب النيم كارد والأفاتار ويرسم البطاقة. يرجع bytes أو None"""
+    if not (p.get("nameCardId") or p.get("profilePicture")):
+        return None
+    nid = str(p.get("nameCardId") or "")
+    pp = p.get("profilePicture") or {}
+    missing = (
+        (nid and nid not in (_store.get("namecards") or {}))
+        or ("id" in pp and str(pp["id"]) not in (_store.get("pfps") or {}))
+    )
+    if missing:  # شي جديد ما وصل للمخزن: نحدّثه (محدود مرة كل 10 دقايق)
+        await load_store(force=True)
+    bg, _ = await _fetch_first_url(namecard_candidates(p))
+    av, _ = await _fetch_first_url(pfp_candidates(p))
+    if bg is None:
+        log.warning("namecard not found for %s (id=%s)", uid, nid)
+    if av is None:
+        log.warning("avatar not found for %s (%s)", uid, pp)
+    img = await asyncio.to_thread(render_profile_card, p, uid, av, bg)
+    return await asyncio.to_thread(pil_to_jpeg, img)
+
+
 async def send_account(message, uid, owner_id):
     await load_store()
     data = await fetch_player(uid)
@@ -2016,9 +2240,17 @@ async def send_account(message, uid, owner_id):
     markup = InlineKeyboardMarkup(rows)
 
     img = None
-    url = pfp_url(p)
-    if url:
-        img = await download(url)
+    try:
+        img = await build_profile_image(p, uid)
+    except Exception:
+        log.exception("profile card failed")
+    if img:
+        # الاسم/UID/AR/WL/البايو صارت داخل الصورة، فالكابشن يكفي منه آخر سطر
+        caption = caption.rsplit("\n\n", 1)[1] if "\n\n" in caption else caption
+    else:
+        url = pfp_url(p)
+        if url:
+            img = await download(url)
     if img:
         await message.reply_photo(photo=img, caption=caption, reply_markup=markup)
     else:
