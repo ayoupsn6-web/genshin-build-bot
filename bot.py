@@ -160,6 +160,8 @@ def init_db():
         "chat_id TEXT PRIMARY KEY, title TEXT, enabled INTEGER NOT NULL DEFAULT 0)"
     )
     migrate_bindings()
+    db_run("CREATE TABLE IF NOT EXISTS bot_settings (k TEXT PRIMARY KEY, v TEXT)")
+    load_settings()
     load_custom()
     load_replies()
     try:
@@ -179,6 +181,29 @@ def migrate_bindings():
             add_uid(user_id, uid, added_at=0)
     except Exception:
         log.exception("migrate bindings failed")
+
+
+_settings = {}
+
+
+def load_settings():
+    _settings.clear()
+    for k, v in db_all("SELECT k, v FROM bot_settings"):
+        _settings[k] = v
+
+
+def set_setting(k, v):
+    db_run(
+        f"INSERT INTO bot_settings (k, v) VALUES ({PH}, {PH}) "
+        "ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+        (k, v),
+    )
+    _settings[k] = v
+
+
+def show_top():
+    """هل التوب (ترتيب Akasha) شغال؟ إذا شغال يحل مكان Total Crit Value في صورة البيلد"""
+    return _settings.get("show_top") == "1"
 
 
 def load_custom():
@@ -1558,21 +1583,6 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
     cons = len(avatar.get("talentIdList") or [])
     ny = H - 150
-    if rank:
-        rf = _font(21, "xbold")
-        rw_ = int(d.textlength(rank, font=rf))
-        pill = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        pd = ImageDraw.Draw(pill)
-        pd.rounded_rectangle(
-            (36, ny - 50, 36 + rw_ + 34, ny - 12),
-            radius=19,
-            fill=(60, 44, 10, 215),
-            outline=(255, 214, 120, 255),
-            width=2,
-        )
-        canvas.alpha_composite(pill)
-        d = ImageDraw.Draw(canvas)
-        txt(d, (53, ny - 31), rank, rf, GOLD, "lm")
     txt(d, (36, ny), name, fit(d, name, 50, 330, 24, "xbold"), WHITE, stroke=2)
     lf = _font(26, "semi")
     txt(d, (38, ny + 62), f"Lv. {lvl}", lf, GOLD, stroke=2)
@@ -1663,9 +1673,13 @@ def _render_own_card(avatar, name, weapon, arts, imgs, rank=None, element=None, 
         ly = int(y + pitch - 2)
         d.line([(SX_ICON, ly), (SX_VAL, ly)], fill=(130, 118, 205), width=1)
         y += pitch
-    total_cv = sum(artifact_cv(a) for a in arts)
-    txt(d, (SX_ICON, PB - 30), "Total Crit Value", _font(22, "semi"), GOLD, "lm")
-    txt(d, (SX_VAL, PB - 30), f"{total_cv:.1f}", _font(38, "dxbold"), GOLD, "rm", shadow=True)
+    if rank:  # التوب شغال وفيه ترتيب: يحل مكان Total Crit Value
+        txt(d, (SX_ICON, PB - 30), "Akasha Ranking", _font(22, "semi"), GOLD, "lm")
+        txt(d, (SX_VAL, PB - 30), rank, _font(38, "dxbold"), GOLD, "rm", shadow=True)
+    else:
+        total_cv = sum(artifact_cv(a) for a in arts)
+        txt(d, (SX_ICON, PB - 30), "Total Crit Value", _font(22, "semi"), GOLD, "lm")
+        txt(d, (SX_VAL, PB - 30), f"{total_cv:.1f}", _font(38, "dxbold"), GOLD, "rm", shadow=True)
 
     # ---------- السلاح ----------
     if weapon:
@@ -1806,8 +1820,13 @@ async def _generate_own(uid, aid):
     weapon, arts = split_equipment(avatar)
     icons = [(weapon or {}).get("flat", {}).get("icon")]
     icons += [(x.get("flat") or {}).get("icon") for x in arts]
+    async def _no_rank():
+        return None
+
     rest, rank, portrait = await asyncio.gather(
-        _fetch_icons(icons), fetch_rank(uid, aid), _fetch_first(cands)
+        _fetch_icons(icons),
+        fetch_rank(uid, aid) if show_top() else _no_rank(),
+        _fetch_first(cands),
     )
     if portrait is None and not custom_splash:  # شخصية جديدة: نجرب مصادر إضافية للكارد
         portrait, _ = await _fetch_first_url(card_url_candidates(aid))
@@ -2725,6 +2744,343 @@ async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await upd.message.reply_text(msg, reply_markup=kb)
 
 
+# ----------------------------------------------------------------------
+# تقييم الشخصية (Character Rating): أسئلة حسب الشخصية + صورة + نصايح
+# ----------------------------------------------------------------------
+_LRI, _PDI = "\u2066", "\u2069"
+
+
+def en(t):
+    """يعزل الكلمة الإنجليزية داخل الجملة العربية عشان ما تتلخبط يمين/يسار"""
+    return f"{_LRI}{t}{_PDI}"
+
+
+_SLOT_EN = {
+    "EQUIP_BRACER": "Flower",
+    "EQUIP_NECKLACE": "Plume",
+    "EQUIP_SHOES": "Sands",
+    "EQUIP_RING": "Goblet",
+    "EQUIP_DRESS": "Circlet",
+}
+_ELEM_DMG_PROP = {
+    "Fire": "FIGHT_PROP_FIRE_ADD_HURT",
+    "Water": "FIGHT_PROP_WATER_ADD_HURT",
+    "Electric": "FIGHT_PROP_ELEC_ADD_HURT",
+    "Ice": "FIGHT_PROP_ICE_ADD_HURT",
+    "Wind": "FIGHT_PROP_WIND_ADD_HURT",
+    "Rock": "FIGHT_PROP_ROCK_ADD_HURT",
+    "Grass": "FIGHT_PROP_GRASS_ADD_HURT",
+}
+_ELEM_EN = {"Fire": "Pyro", "Water": "Hydro", "Electric": "Electro", "Ice": "Cryo",
+            "Wind": "Anemo", "Rock": "Geo", "Grass": "Dendro"}
+_SCALE_PROPS = {
+    "HP": ("FIGHT_PROP_HP_PERCENT", "FIGHT_PROP_HP"),
+    "ATK": ("FIGHT_PROP_ATTACK_PERCENT", "FIGHT_PROP_ATTACK"),
+    "DEF": ("FIGHT_PROP_DEFENSE_PERCENT", "FIGHT_PROP_DEFENSE"),
+    "EM": ("FIGHT_PROP_ELEMENT_MASTERY", "FIGHT_PROP_ELEMENT_MASTERY"),
+}
+_PCT_TO_SCALE = {v[0]: k for k, v in _SCALE_PROPS.items()}
+EXTRA_CR_OPTIONS = [0, 10, 20, 40]  # قيم زيادة الكريت ريت من الست/السلاح/التالنت
+
+
+def rating_grade_piece(cv):
+    return "S" if cv >= 35 else "A" if cv >= 25 else "B" if cv >= 15 else "C"
+
+
+def rating_grade_total(t):
+    return "S" if t >= 220 else "A" if t >= 180 else "B" if t >= 140 else "C"
+
+
+def detect_scaling(avatar):
+    """يحدد الستات اللي تعتمد عليه الشخصية من القطع والسلاح (تخمين مبني على البيلد نفسه)"""
+    weapon, arts = split_equipment(avatar)
+    votes = {"HP": 0.0, "ATK": 0.0, "DEF": 0.0, "EM": 0.0}
+    for a in arts:
+        flat = a.get("flat") or {}
+        et = flat.get("equipType")
+        main = (flat.get("reliquaryMainstat") or {}).get("mainPropId", "")
+        k = _PCT_TO_SCALE.get(main)
+        if k:
+            votes[k] += 3.0 if et == "EQUIP_SHOES" else 1.0
+        for s in flat.get("reliquarySubstats") or []:
+            k = _PCT_TO_SCALE.get(s.get("appendPropId", ""))
+            if k:
+                votes[k] += 0.3
+    if weapon:
+        for st in ((weapon.get("flat") or {}).get("weaponStats") or [])[1:2]:
+            k = _PCT_TO_SCALE.get(st.get("appendPropId", ""))
+            if k:
+                votes[k] += 1.5
+    best = max(votes, key=votes.get)
+    return best if votes[best] > 0 else "ATK"
+
+
+def rating_questions(element, scale):
+    """أسئلة التيم حسب عنصر الشخصية وستاتها. كل سؤال: (مفتاح، نص، [(زر، قيمة)])"""
+    yn = [("✅ Yes", 1), ("❌ No", 0)]
+    qs = []
+    if scale == "ATK":
+        qs.append(("res", f"هل تلعب {en('Pyro Resonance')} (شخصيتين {en('Pyro')} في التيم)؟\n"
+                          f"يعطي {en('+25% ATK')}.", yn))
+    elif scale == "HP":
+        qs.append(("res", f"هل تلعب {en('Hydro Resonance')} (شخصيتين {en('Hydro')} في التيم)؟\n"
+                          f"يعطي {en('+25% Max HP')}.", yn))
+    elif scale == "EM":
+        qs.append(("res", f"هل تلعب {en('Dendro Resonance')} (شخصيتين {en('Dendro')} في التيم)؟\n"
+                          f"يعطي {en('+50 EM')} (ويزيد مع التفاعلات).", yn))
+    if element == "Ice":
+        qs.append(("cryo", f"هل تلعب {en('Cryo Resonance')} (شخصيتين {en('Cryo')} في التيم)؟\n"
+                           f"يعطي {en('+15% Crit Rate')} على عدو متأثر بـ{en('Cryo')} أو متجمد.", yn))
+    qs.append(("extra", f"هل في ست / سلاح / تالنت يزيد {en('Crit Rate')} للشخصية؟\n"
+                        f"اختر مقدار الزيادة اللي تشتغل فعلاً وقت اللعب:",
+               [("None", 0), ("+10%", 1), ("+20%", 2), ("+40%", 3)]))
+    return qs
+
+
+def rating_compute(avatar, element, ans):
+    fp = avatar.get("fightPropMap") or {}
+    cr, cd, er = fp.get("20", 0) * 100, fp.get("22", 0) * 100, fp.get("23", 0) * 100
+    em = fp.get("28", 0)
+    weapon, arts = split_equipment(avatar)
+    scale = detect_scaling(avatar)
+    cvs = [artifact_cv(a) for a in arts]
+    total = sum(cvs)
+    extra_cr = 0.0
+    cryo = bool(ans.get("cryo"))
+    if cryo:
+        extra_cr += 15
+    extra_cr += EXTRA_CR_OPTIONS[ans.get("extra", 0)] if ans.get("extra", 0) < len(EXTRA_CR_OPTIONS) else 0
+    eff_cr = cr + extra_cr
+    base_hp, base_atk = fp.get("1", 0), fp.get("4", 0)
+    scale_total = {"HP": fp.get("2000", 0), "ATK": fp.get("2001", 0),
+                   "DEF": fp.get("2002", 0), "EM": em}[scale]
+    scale_eff = scale_total
+    if ans.get("res"):
+        if scale == "ATK":
+            scale_eff += base_atk * 0.25
+        elif scale == "HP":
+            scale_eff += base_hp * 0.25
+        elif scale == "EM":
+            scale_eff += 50
+    return {
+        "cr": cr, "cd": cd, "er": er, "em": em, "eff_cr": eff_cr, "extra_cr": extra_cr,
+        "cryo": cryo, "scale": scale, "scale_total": scale_total, "scale_eff": scale_eff,
+        "res": bool(ans.get("res")), "cvs": cvs, "total": total, "arts": arts,
+        "grades": [rating_grade_piece(c) for c in cvs], "tgrade": rating_grade_total(total),
+        "weapon": weapon, "element": element,
+    }
+
+
+def rating_tips(r):
+    """نصايح نصية (عربي + مصطلحات إنجليزية معزولة). كل عنصر: (رمز، نص)"""
+    tips = []
+    cr, cd, eff = r["cr"], r["cd"], r["eff_cr"]
+    cap = min(eff, 100)
+    # 1) Crit Rate
+    if r["extra_cr"] > 0:
+        cond = f" ({en('Cryo Resonance')} يشتغل بس على عدو متأثر بـ{en('Cryo')})" if r["cryo"] else ""
+        tips.append(("ℹ️", f"{en('Crit Rate')} الظاهر {cr:.1f}% بس الفعلي وقت اللعب حوالي {eff:.1f}%{cond}."))
+    if eff >= 100:
+        over = eff - 100
+        if r["extra_cr"] > 0 and cr < 100:
+            tips.append(("✅", f"{en('Crit Rate')} الفعلي توصل 100% مع البونصات. لا تزيد عليه، وجّه الرولات لـ{en('Crit DMG')}."
+                               f" (الزايد {over:.0f}% يضيع)"))
+        else:
+            tips.append(("⚠️", f"{en('Crit Rate')} فوق 100%، الزايد {over:.0f}% مهدور. وجّه الرولات لـ{en('Crit DMG')}."))
+    elif eff < 50:
+        tips.append(("⚠️", f"{en('Crit Rate')} قليل ({eff:.1f}%). ركّز على رولات {en('Crit Rate')} أو دوّر على مصدر يزيده."))
+    elif eff < 70:
+        tips.append(("⚠️", f"{en('Crit Rate')} متوسط ({eff:.1f}%). الأفضل توصل 70% أو أكثر."))
+    else:
+        tips.append(("✅", f"{en('Crit Rate')} {eff:.1f}%: ممتاز."))
+    # 2) النسبة بين الكريتين
+    if cap > 0:
+        ratio = cd / cap
+        if ratio < 1.6:
+            tips.append(("⚠️", f"{en('Crit DMG')} ({cd:.1f}%) قليل مقارنة بالـ{en('Crit Rate')}. النسبة المثالية قريبة من 1:2."))
+        elif ratio > 2.6 and eff < 100:
+            tips.append(("⚠️", f"{en('Crit DMG')} عالي ({cd:.1f}%) بس الـ{en('Crit Rate')} ناقص. زوّد {en('Crit Rate')}."))
+        else:
+            tips.append(("✅", f"نسبة الكريت ممتازة ({en('1 : %.2f' % ratio)})."))
+    # 3) قطع ضعيفة / مو +20
+    weak, low_lv = [], []
+    for a, c in zip(r["arts"], r["cvs"]):
+        flat = a.get("flat") or {}
+        slot = _SLOT_EN.get(flat.get("equipType"), "?")
+        lv = (a.get("reliquary") or {}).get("level", 1) - 1
+        if lv < 20:
+            low_lv.append(f"{en(slot)} (+{lv})")
+        elif c < 15:
+            weak.append(f"{en(slot)} ({en('CV %.1f' % c)})")
+    if weak:
+        tips.append(("⚠️", "قطع ضعيفة في الكريت: " + "، ".join(weak) + "."))
+    if low_lv:
+        tips.append(("⚠️", "قطع مو +20: " + "، ".join(low_lv) + "."))
+    # 4) ستات رئيسية غلط
+    scale = r["scale"]
+    for a in r["arts"]:
+        flat = a.get("flat") or {}
+        et = flat.get("equipType")
+        main = (flat.get("reliquaryMainstat") or {}).get("mainPropId", "")
+        if et == "EQUIP_SHOES" and main in _PCT_TO_SCALE and _PCT_TO_SCALE[main] != scale:
+            tips.append(("⚠️", f"{en('Sands')}: الستات الرئيسي {en(STAT_LABELS.get(main, main))} "
+                               f"مو متوافق مع الشخصية (تعتمد على {en(scale)})."))
+        if et == "EQUIP_RING" and main.endswith("_ADD_HURT"):
+            want = _ELEM_DMG_PROP.get(r["element"] or "")
+            if want and main != want and main != "FIGHT_PROP_PHYSICAL_ADD_HURT":
+                tips.append(("⚠️", f"{en('Goblet')} فيها {en(STAT_LABELS.get(main, main))} "
+                                   f"بس عنصر الشخصية {en(_ELEM_EN.get(r['element'], '?'))}."))
+    # 5) سب ستات مهدورة (flat)
+    flat_ids = {"HP": "FIGHT_PROP_HP", "ATK": "FIGHT_PROP_ATTACK", "DEF": "FIGHT_PROP_DEFENSE"}
+    wasted = 0
+    for a in r["arts"]:
+        for s in (a.get("flat") or {}).get("reliquarySubstats") or []:
+            pid = s.get("appendPropId", "")
+            if pid in flat_ids.values() and pid != _SCALE_PROPS.get(scale, ("", ""))[1]:
+                wasted += 1
+    if wasted >= 3:
+        tips.append(("⚠️", f"عندك {wasted} سب ستات {en('flat')} ما تفيد الشخصية. حاول تبدّل القطع اللي فيها."))
+    # 6) الستات الأساسي بعد البونصات
+    if r["res"] and r["scale_eff"] > r["scale_total"]:
+        tips.append(("ℹ️", f"{en(scale)} الفعلي مع البونص حوالي {r['scale_eff']:,.0f} (الظاهر {r['scale_total']:,.0f})."))
+    return tips[:8]
+
+
+def render_rating_card(r, name_latin, level, cons):
+    """بطاقة التقييم (ديزاين 3): حلقة الدرجة + بطاقات القطع + ملخص الستات. إنجليزي فقط عشان ما يتلخبط الاتجاه"""
+    from PIL import Image, ImageDraw
+
+    W, H = 1100, 1250
+    GOLD, WHITE, LILAC = (255, 214, 120), (245, 242, 255), (190, 180, 235)
+    GCOL = {"S": (255, 200, 80), "A": (175, 135, 255), "B": (90, 165, 255), "C": (150, 150, 170)}
+    im = Image.new("RGB", (W, H))
+    dd = ImageDraw.Draw(im)
+    for y in range(H):
+        t = y / H
+        dd.line([(0, y), (W, y)], fill=(int(44 - 16 * t), int(34 - 12 * t), int(92 - 40 * t)))
+    d = ImageDraw.Draw(im, "RGBA")
+    d.text((50, 40), "Character Rating", font=_gfont(56, "bold"), fill=WHITE)
+    sub = []
+    if name_latin:
+        sub.append(name_latin)
+    sub.append(f"Lv. {level}")
+    sub.append(f"C{cons}")
+    if r["element"]:
+        sub.append(_ELEM_EN.get(r["element"], ""))
+    sub.append(f"Scales with {r['scale']}")
+    d.text((50, 112), "  •  ".join(s for s in sub if s), font=_gfont(30, "semi"), fill=LILAC)
+
+    tg = r["tgrade"]
+    cx, cy, R = 300, 400, 170
+    d.ellipse((cx - R, cy - R, cx + R, cy + R), outline=(255, 255, 255, 50), width=28)
+    frac = min(r["total"] / 260, 1)
+    if frac > 0:
+        d.arc((cx - R, cy - R, cx + R, cy + R), -90, -90 + 360 * frac, fill=GCOL[tg], width=28)
+    d.text((cx, cy - 10), f"{r['total']:.0f}", font=_gfont(110, "bold"), fill=WHITE, anchor="mm")
+    d.text((cx, cy + 70), "Total CV", font=_gfont(32, "semi"), fill=LILAC, anchor="mm")
+    d.text((620, 260), "Grade", font=_gfont(34, "semi"), fill=LILAC)
+    d.text((620, 300), tg, font=_gfont(150, "bold"), fill=GCOL[tg])
+    cap = min(r["eff_cr"], 100)
+    ratio = (r["cd"] / cap) if cap > 0 else 0
+    d.text((810, 290), "Crit ratio", font=_gfont(34, "semi"), fill=LILAC)
+    d.text((810, 335), f"1 : {ratio:.2f}" if ratio else "-", font=_gfont(60, "bold"), fill=GOLD)
+    d.text((810, 420), "Crit Rate", font=_gfont(30, "semi"), fill=LILAC)
+    cr_line = f"{r['cr']:.1f}%" if not r["extra_cr"] else f"{r['cr']:.1f}% → {r['eff_cr']:.1f}%"
+    d.text((810, 458), cr_line, font=_gfont(32, "bold"), fill=GOLD)
+
+    for i in range(5):
+        x = 50 + i * 204
+        d.rounded_rectangle((x, 640, x + 190, 830), radius=20, fill=(255, 255, 255, 26),
+                            outline=(255, 255, 255, 40), width=2)
+        if i < len(r["arts"]):
+            slot = _SLOT_EN.get((r["arts"][i].get("flat") or {}).get("equipType"), "?")
+            g = r["grades"][i]
+            d.text((x + 95, 668), slot, font=_gfont(26, "semi"), fill=LILAC, anchor="ma")
+            d.text((x + 95, 712), g, font=_gfont(70, "bold"), fill=GCOL[g], anchor="ma")
+            d.text((x + 95, 792), f"{r['cvs'][i]:.1f}", font=_gfont(28, "bold"), fill=GOLD, anchor="ma")
+
+    d.rounded_rectangle((40, 870, W - 40, 1200), radius=24, fill=(255, 255, 255, 26),
+                        outline=(255, 255, 255, 40), width=2)
+    d.text((75, 892), "Key stats", font=_gfont(40, "bold"), fill=GOLD)
+    rows = [
+        ("Crit DMG", f"{r['cd']:.1f}%"),
+        ("Energy Recharge", f"{r['er']:.1f}%"),
+        (f"{r['scale']}" + (" (with bonus)" if r["res"] and r["scale_eff"] > r["scale_total"] else ""),
+         f"{r['scale_eff']:,.0f}"),
+    ]
+    if r["scale"] != "EM":
+        rows.append(("Elemental Mastery", f"{r['em']:.0f}"))
+    for i, (k, v) in enumerate(rows):
+        y = 975 + i * 55
+        d.text((80, y), k, font=_gfont(32, "semi"), fill=LILAC, anchor="lm")
+        d.text((W - 80, y), v, font=_gfont(36, "bold"), fill=WHITE, anchor="rm")
+    return pil_to_jpeg(im)
+
+
+def _rating_markup(aid, uid, owner, ans, q):
+    rows, row = [], []
+    for label, val in q[2]:
+        row.append(InlineKeyboardButton(label, callback_data=f"r:{aid}:{uid}:{ans}{val}:{owner}"))
+    rows.append(row)
+    rows.append([InlineKeyboardButton("✖️ إلغاء", callback_data=f"rtc:{owner}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def rating_flow(q, ctx, parts):
+    """r:{aid}:{uid}:{answers}:{owner}  (answers = أرقام الإجابات السابقة)"""
+    aid, uid, ans_s, owner = parts[1], parts[2], parts[3], int(parts[4])
+    chat_id = q.message.chat_id
+    await load_store()
+    data = await fetch_player(uid)
+    avatar = next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
+    if not avatar:
+        await q.answer("ما لقيت بيانات الشخصية. اكتب حسابي من جديد.", show_alert=True)
+        return
+    element = ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
+    if element in (None, "None"):
+        element = None
+    scale = detect_scaling(avatar)
+    qs = rating_questions(element, scale)
+    if not ans_s.isdigit() and ans_s != "":
+        await q.answer("زر قديم، ابدأ من جديد.", show_alert=True)
+        return
+    if len(ans_s) < len(qs):
+        await q.answer()
+        step = len(ans_s)
+        head = f"⭐ تقييم الشخصية  ({step + 1}/{len(qs)})\n\n"
+        txt = head + qs[step][1]
+        markup = _rating_markup(aid, uid, owner, ans_s, qs[step])
+        try:
+            if step == 0 and q.message.photo:
+                await ctx.bot.send_message(chat_id, txt, reply_markup=markup)
+            else:
+                await q.edit_message_text(txt, reply_markup=markup)
+        except Exception:
+            await ctx.bot.send_message(chat_id, txt, reply_markup=markup)
+        return
+    # ---- اكتملت الإجابات ----
+    await q.answer("⏳ جاري التقييم...")
+    ans = {}
+    for (key, _t, _o), ch in zip(qs, ans_s):
+        ans[key] = int(ch)
+    r = rating_compute(avatar, element, ans)
+    name = char_name(aid)
+    lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
+    cons = len(avatar.get("talentIdList") or [])
+    latin = name if name.isascii() else ""
+    img = await asyncio.to_thread(render_rating_card, r, latin, lvl, cons)
+    tips = rating_tips(r)
+    body = "\n\n".join(f"{ic} {t}" for ic, t in tips)
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    await ctx.bot.send_photo(chat_id, photo=img, caption=f"⭐ {name}")
+    await ctx.bot.send_message(chat_id, f"نصايح لبيلد {name}:\n\n{body}\n\n"
+                                        f"ملاحظة: التقييم مبني على إجاباتك وعلى الـ{en('CV')} للقطع. "
+                                        f"الرقم الفعلي يتغير حسب التيم.")
+
+
 async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = upd.callback_query
     parts = (q.data or "").split(":")
@@ -2732,7 +3088,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "r": 5, "rtc": 2}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -2740,6 +3096,25 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if q.from_user.id != int(parts[-1]):
             await q.answer("هذا الزر مو لك، اكتب الأمر بنفسك 🚫", show_alert=True)
             return
+
+    # ---- تقييم الشخصية ----
+    if kind == "rtc":
+        await q.answer()
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        return
+    if kind == "r":
+        try:
+            await rating_flow(q, ctx, parts)
+        except EnkaError as e:
+            await q.answer()
+            await ctx.bot.send_message(q.message.chat_id, e.arabic())
+        except Exception:
+            log.exception("rating failed")
+            await q.answer("صار خطأ، جرب مرة ثانية.", show_alert=True)
+        return
 
     # ---- ربط / إلغاء ----
     if kind in ("bind", "cancel"):
@@ -2825,14 +3200,16 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                             raise
                         await asyncio.sleep(2)
                 if img:
-                    markup = None
+                    rows_ = [[InlineKeyboardButton(
+                        "⭐ تقييم الشخصية",
+                        callback_data=f"r:{aid}:{uid}::{q.from_user.id}",
+                    )]]
                     if q.from_user.id in ADMIN_IDS:
-                        markup = InlineKeyboardMarkup(
-                            [[InlineKeyboardButton(
-                                "⚙️ تعديل الشخصية",
-                                callback_data=f"ed:{aid}:{uid}:{q.from_user.id}",
-                            )]]
-                        )
+                        rows_.append([InlineKeyboardButton(
+                            "⚙️ تعديل الشخصية",
+                            callback_data=f"ed:{aid}:{uid}:{q.from_user.id}",
+                        )])
+                    markup = InlineKeyboardMarkup(rows_)
                     await ctx.bot.send_photo(
                         chat_id, photo=img, caption=name, reply_markup=markup
                     )
@@ -3256,6 +3633,10 @@ async def cmd_groups(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def panel_markup(owner):
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton(
+                "🏆 التوب: شغال ✅" if show_top() else "🏆 التوب: مطفي ❌",
+                callback_data=f"pn:top:{owner}",
+            )],
             [InlineKeyboardButton("➕ إضافة شخصية جديدة", callback_data=f"pn:add:{owner}")],
             [
                 InlineKeyboardButton("📋 الشخصيات المعدلة", callback_data=f"pn:list:{owner}"),
@@ -3263,6 +3644,36 @@ def panel_markup(owner):
             ],
             [InlineKeyboardButton("👥 الجروبات", callback_data="gp:list")],
         ]
+    )
+
+
+async def toggle_top(bot, message, owner):
+    new = not show_top()
+    await asyncio.to_thread(set_setting, "show_top", "1" if new else "0")
+    _cards_cache.clear()  # عشان الصور القديمة ما تبقى
+    try:
+        await message.edit_reply_markup(reply_markup=panel_markup(owner))
+    except Exception:
+        pass
+    await bot.send_message(
+        message.chat_id,
+        "🏆 التوب صار شغال ✅\nيطلع في صورة البيلد مكان Total Crit Value."
+        "\n(إذا ما توفر ترتيب لشخصية معينة، تطلع Total Crit Value لها عادي.)"
+        if new
+        else "🏆 التوب انطفى ❌\nرجعت Total Crit Value في صورة البيلد زي ما كانت.",
+    )
+
+
+async def cmd_top(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/top = تشغيل/إطفاء التوب بسرعة (للأدمن)"""
+    if not _is_admin(upd):
+        return
+    new = not show_top()
+    await asyncio.to_thread(set_setting, "show_top", "1" if new else "0")
+    _cards_cache.clear()
+    await upd.message.reply_text(
+        "🏆 التوب: شغال ✅ (يحل مكان Total Crit Value)" if new
+        else "🏆 التوب: مطفي ❌ (رجعت Total Crit Value)"
     )
 
 
@@ -3456,6 +3867,8 @@ async def admin_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
         act = parts[1]
         if act == "home":
             await send_panel(ctx.bot, chat_id, owner)
+        elif act == "top":
+            await toggle_top(ctx.bot, q.message, owner)
         elif act == "add":
             flow("n_id")
             await ctx.bot.send_message(
@@ -3748,6 +4161,7 @@ def main():
     app.add_handler(CommandHandler("myid", cmd_myid))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("panel", cmd_panel))
+    app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("setname", cmd_setname))
     app.add_handler(CommandHandler("delchar", cmd_delchar))
     app.add_handler(CommandHandler("chars", cmd_chars))
