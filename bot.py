@@ -2192,6 +2192,64 @@ def pfp_candidates(player):
     return urls
 
 
+_GFONT_FILES = {"bold": "SourceSans3-Bold.ttf", "semi": "SourceSans3-Semibold.ttf"}
+_GFONT_CACHE = {}
+
+
+def _gfont(size, weight="bold"):
+    """خط البروفايل (قريب من خط اللعبة). إذا ملف الخط مفقود يرجع للخط القديم."""
+    from PIL import ImageFont
+
+    w = "bold" if weight in ("bold", "xbold", "dbold", "dxbold") else "semi"
+    key = (size, w)
+    if key in _GFONT_CACHE:
+        return _GFONT_CACHE[key]
+    f = None
+    path = _gfont_path(w)
+    if path:
+        try:
+            f = ImageFont.truetype(path, size)
+        except Exception:
+            log.warning("profile font unreadable: %s", path)
+    if f is None:
+        f = _font(size, weight)
+        return f  # ما نخزنه، عشان نعيد المحاولة لاحقاً
+    _GFONT_CACHE[key] = f
+    return f
+
+
+_GFONT_URL = "https://github.com/adobe-fonts/source-sans/raw/release/TTF/"
+_gfont_fail_ts = [0.0]
+
+
+def _gfont_path(w):
+    """يرجع مسار ملف الخط؛ إذا مفقود ينزّله تلقائياً (مرة وحدة) من GitHub."""
+    name = _GFONT_FILES[w]
+    for d in (_FONT_DIR, "/tmp/bot_fonts"):
+        fp = os.path.join(d, name)
+        if os.path.isfile(fp) and os.path.getsize(fp) > 100000:
+            return fp
+    if time.time() - _gfont_fail_ts[0] < 300:
+        return None
+    for d in (_FONT_DIR, "/tmp/bot_fonts"):
+        try:
+            os.makedirs(d, exist_ok=True)
+            r = httpx.get(_GFONT_URL + name, timeout=25, follow_redirects=True,
+                          headers={"User-Agent": USER_AGENT})
+            r.raise_for_status()
+            if len(r.content) < 100000:
+                raise ValueError("bad font download")
+            fp = os.path.join(d, name)
+            with open(fp, "wb") as fh:
+                fh.write(r.content)
+            log.info("downloaded font %s", name)
+            return fp
+        except Exception:
+            log.warning("font download failed (%s)", d, exc_info=True)
+    _gfont_fail_ts[0] = time.time()
+    return None
+
+
 def _prof_font(size, text, weight="bold"):
     from PIL import ImageFont
 
@@ -2201,7 +2259,7 @@ def _prof_font(size, text, weight="bold"):
                 return ImageFont.truetype(p, size)
             except Exception:
                 continue
-    return _font(size, weight)
+    return _gfont(size, weight)
 
 
 def _shape_text(text):
@@ -2300,25 +2358,38 @@ def render_profile_card(player, uid, avatar_img=None, bg_img=None):
     # بلاطة الـ UID
     d = ImageDraw.Draw(canvas, "RGBA")
     d.rounded_rectangle((28, 350, 380, 402), radius=26, fill=(40, 38, 52, 205), outline=(150, 150, 170, 200), width=2)
-    d.text((204, 376), "UID %s" % uid, font=_font(34, "medium"), fill=cream, anchor="mm")
+    d.text((204, 376), "UID %s" % uid, font=_gfont(38, "semi"), fill=cream, anchor="mm")
 
     # الاسم والبايو
     nick = str(player.get("nickname") or "?")
-    txt, f = _fit(d, nick, "bold", 66, 800, 34)
-    shadow_text((415, 100), txt, f)
+    txt, f = _fit(d, nick, "bold", 76, 800, 36)
     sig = str(player.get("signature") or "").strip()
+    bio_lines = _wrap_bio(d, sig, "semi", 40, 800) if sig else []
+
+    # مربعات رصاصية شفافة خلف الكلام (مثل اللعبة)
+    PX0, PX1 = 392, 1248
+    head_bottom = 188 + 46 * (len(bio_lines) - 1) + 32 if bio_lines else 150
+    stats_top, stats_bottom = 330 - 46, 430 + 46
+    panels = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(panels)
+    pd.rounded_rectangle((PX0, 38, PX1, head_bottom), radius=18, fill=(34, 32, 38, 112))
+    pd.rounded_rectangle((PX0, stats_top, PX1, stats_bottom), radius=18, fill=(34, 32, 38, 112))
+    canvas = Image.alpha_composite(canvas, panels)
+    d = ImageDraw.Draw(canvas, "RGBA")
+
+    shadow_text((415, 100), txt, f)
     y = 188
-    for txt, f in _wrap_bio(d, sig, "medium", 36, 800) if sig else []:
+    for txt, f in bio_lines:
         shadow_text((415, y), txt, f)
         y += 46
 
     # AR / WL
     def row(yy, label, val):
-        shadow_text((415, yy), label, _font(44, "bold"))
-        shadow_text((1138, yy), str(val), _font(44, "bold"), "rm")
+        shadow_text((415, yy), label, _gfont(50, "semi"))
+        shadow_text((1138, yy), str(val), _gfont(50, "semi"), "rm")
         dd = ImageDraw.Draw(canvas, "RGBA")
         dd.ellipse((1168, yy - 24, 1216, yy + 24), fill=(235, 238, 245, 255))
-        dd.text((1192, yy), "i", font=_font(34, "bold"), fill=(70, 100, 150, 255), anchor="mm")
+        dd.text((1192, yy), "i", font=_gfont(36, "bold"), fill=(70, 100, 150, 255), anchor="mm")
 
     row(330, "Adventure Rank", player.get("level", "?"))
     row(430, "World Level", player.get("worldLevel", "?"))
@@ -2388,6 +2459,7 @@ async def _profile_diag(p):
         f"nameCardId: {nid or 'ما جا من Enka'}",
         f"في namecards.json: {'نعم ' + str(nc)[:160] if nc else 'لا'} (عدد المحفوظ: {len(_store.get('namecards') or {})})",
         f"profilePicture: {pp}",
+        f"كل مفاتيح playerInfo: {sorted(p.keys())}",
         f"في pfps.json: {'نعم' if str(pp.get('id')) in (_store.get('pfps') or {}) else 'لا'} (عدد المحفوظ: {len(_store.get('pfps') or {})})",
     ]
     nurls = namecard_candidates(p) + _urls_for_names(await _namecard_names_from_gdb(nid) if nid else [])
