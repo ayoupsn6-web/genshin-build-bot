@@ -14,9 +14,11 @@ from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -40,6 +42,16 @@ ADMIN_IDS = {
     if x.isdigit()
 }
 
+# القروب الوحيد المسموح فيه استخدام البوت بشكل افتراضي (يوزر القروب بدون @)
+MAIN_GROUP = os.getenv("MAIN_GROUP", "Genshin3rp").lstrip("@").strip()
+MAIN_GROUP_ID = os.getenv("MAIN_GROUP_ID", "").strip()  # اختياري إذا القروب بدون يوزر
+GROUP_LINK = f"https://t.me/{MAIN_GROUP}"
+GROUP_NOTICE = (
+    "هذا البوت خاص بقروب جنشن عرب 🔒\n"
+    "إذا تبون تستخدمونه ادخلوا القروب 👇"
+)
+_grp_cache = {}  # chat_id(str) -> 1 مفعّل / 0 معطّل
+_notice_ts = {}
 ENKA_URL = "https://enka.network/api/uid/{uid}"
 ENKA_UI = "https://enka.network/ui/{icon}.png"
 STORE_BASE = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/"
@@ -143,9 +155,18 @@ def init_db():
             db_run(f"ALTER TABLE custom_chars ADD COLUMN {ine}{col} {typ}")
         except Exception:
             pass  # العمود موجود من قبل
+    db_run(
+        "CREATE TABLE IF NOT EXISTS bot_groups ("
+        "chat_id TEXT PRIMARY KEY, title TEXT, enabled INTEGER NOT NULL DEFAULT 0)"
+    )
     migrate_bindings()
     load_custom()
     load_replies()
+    try:
+        for cid, en in db_all("SELECT chat_id, enabled FROM bot_groups"):
+            _grp_cache[str(cid)] = int(en or 0)
+    except Exception:
+        log.exception("load groups failed")
 
 
 def migrate_bindings():
@@ -372,7 +393,7 @@ async def load_store(force=False):
                     log.exception("pfps.json failed")
                 for src_url in PFPS_EXTRA_URLS:  # مصادر إضافية للأفاتارات الجديدة
                     try:
-                        r = await client.get(src_url)
+                        r = await client.get(src_url, timeout=8)
                         r.raise_for_status()
                         rows = r.json()
                         if isinstance(rows, dict):
@@ -387,7 +408,7 @@ async def load_store(force=False):
                         log.warning("extra pfps source failed: %s", src_url)
                 namecards = {}
                 try:
-                    r = await client.get(NAMECARDS_URL)
+                    r = await client.get(NAMECARDS_URL, timeout=15)
                     r.raise_for_status()
                     namecards = r.json()
                 except Exception:
@@ -729,6 +750,35 @@ async def _fetch_first_url(urls):
                 except Exception:
                     log.warning("card url failed (try %s): %s", attempt + 1, u)
                 await asyncio.sleep(1)
+    return None, None
+
+
+async def _fetch_first_fast(urls, timeout=8, limit=14):
+    """نسخة سريعة: تجرب الروابط بالتوازي (أقصى انتظار = timeout) وترجع أول نتيجة حسب الترتيب"""
+    from PIL import Image
+
+    urls = list(dict.fromkeys(urls))[:limit]
+    if not urls:
+        return None, None
+    async with httpx.AsyncClient(
+        timeout=timeout, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+    ) as client:
+
+        async def one(u):
+            try:
+                r = await client.get(u)
+                if r.status_code == 200 and r.content:
+                    img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+                    if min(img.size) >= 64:
+                        return img, r.content
+            except Exception:
+                pass
+            return None
+
+        results = await asyncio.gather(*(one(u) for u in urls))
+    for r in results:
+        if r:
+            return r
     return None, None
 
 
@@ -2203,15 +2253,18 @@ async def build_profile_image(p, uid):
         or ("id" in pp and str(pp["id"]) not in (_store.get("pfps") or {}))
     )
     if missing:  # شي جديد ما وصل للمخزن: نحدّثه (محدود مرة كل 10 دقايق)
-        await load_store(force=True)
+        try:
+            await asyncio.wait_for(load_store(force=True), 15)
+        except Exception:
+            log.warning("store refresh timed out")
     bg = None
     if nid:
-        bg, _ = await _fetch_first_url(namecard_candidates(p))
+        bg, _ = await _fetch_first_fast(namecard_candidates(p))
         if bg is None:
             gdb = await _namecard_names_from_gdb(nid)
             if gdb:
-                bg, _ = await _fetch_first_url(_urls_for_names(gdb))
-    av, _ = await _fetch_first_url(pfp_candidates(p))
+                bg, _ = await _fetch_first_fast(_urls_for_names(gdb))
+    av, _ = await _fetch_first_fast(pfp_candidates(p))
     if bg is None:
         log.warning("namecard not found for %s (id=%s)", uid, nid)
     if av is None:
@@ -2270,7 +2323,7 @@ async def send_account(message, uid, owner_id):
 
     img, av = None, None
     try:
-        img, av = await build_profile_image(p, uid)
+        img, av = await asyncio.wait_for(build_profile_image(p, uid), 40)
     except Exception:
         log.exception("profile card failed")
     if img:
@@ -2683,6 +2736,247 @@ CANCEL_HINT = "\n(للإلغاء اكتب: الغاء)"
 _PANEL_WORDS = {norm(x) for x in ("لوحة", "لوحة التحكم", "panel")}
 
 
+
+# ----------------------------------------------------------------------
+# الجروبات: البوت خاص بقروب جنشن عرب. أي جروب ثاني تنعطّل أوامره لين الأدمن يفعّلها
+# ----------------------------------------------------------------------
+def grp_upsert(chat_id, title):
+    db_run(
+        f"INSERT INTO bot_groups (chat_id, title, enabled) VALUES ({PH}, {PH}, 0) "
+        "ON CONFLICT (chat_id) DO UPDATE SET title = excluded.title",
+        (str(chat_id), title or ""),
+    )
+
+
+def grp_set_enabled(chat_id, val):
+    db_run(f"UPDATE bot_groups SET enabled = {PH} WHERE chat_id = {PH}", (1 if val else 0, str(chat_id)))
+    _grp_cache[str(chat_id)] = 1 if val else 0
+
+
+def grp_delete(chat_id):
+    db_run(f"DELETE FROM bot_groups WHERE chat_id = {PH}", (str(chat_id),))
+    _grp_cache.pop(str(chat_id), None)
+
+
+def grp_all():
+    return db_all("SELECT chat_id, title, enabled FROM bot_groups ORDER BY title")
+
+
+def is_main_group(chat):
+    if MAIN_GROUP_ID and str(chat.id) == MAIN_GROUP_ID:
+        return True
+    return bool(chat.username and chat.username.lower() == MAIN_GROUP.lower())
+
+
+def join_markup():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("➡️ ادخل قروب جنشن عرب", url=GROUP_LINK)]])
+
+
+async def _send_notice(message, chat_id):
+    now = time.time()
+    if now - _notice_ts.get(chat_id, 0) < 30:  # ما نكرر الرسالة أكثر من مرة كل 30 ثانية
+        return
+    _notice_ts[chat_id] = now
+    try:
+        await message.reply_text(GROUP_NOTICE, reply_markup=join_markup())
+    except Exception:
+        log.warning("group notice failed", exc_info=True)
+
+
+async def group_gate(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """يشتغل قبل كل الهاندلرز: في الجروبات الغير مسموحة يمنع الأوامر ويرد برسالة القروب"""
+    if upd.my_chat_member or upd.chat_member:
+        return
+    chat = upd.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    if is_main_group(chat):
+        return
+    key = str(chat.id)
+    if key not in _grp_cache:  # جروب ما سجلناه (انضاف والبوت مطفي)
+        _grp_cache[key] = 0
+        try:
+            await asyncio.to_thread(grp_upsert, key, chat.title)
+        except Exception:
+            log.exception("group upsert failed")
+    if _grp_cache.get(key):
+        return
+    q = upd.callback_query
+    if q:
+        try:
+            await q.answer("هذا البوت خاص بقروب جنشن عرب. ادخلوا القروب: " + GROUP_LINK, show_alert=True)
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+    m = upd.effective_message
+    text = ((m.text or m.caption or "") if m else "").strip()
+    triggered = False
+    if text:
+        if text.startswith("/"):
+            first = text.split()[0]
+            tag = first.split("@", 1)[1].lower() if "@" in first else None
+            me = (ctx.bot.username or "").lower()
+            triggered = tag is None or tag == me
+        else:
+            triggered = (
+                text.lower() in ACCOUNT_WORDS
+                or bool(UID_RE.match(text))
+                or norm(text) in _replies
+            )
+    if triggered and m:
+        await _send_notice(m, key)
+    raise ApplicationHandlerStop
+
+
+async def on_my_chat_member(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ev = upd.my_chat_member
+    chat = ev.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    key = str(chat.id)
+    new = ev.new_chat_member.status
+    if new in ("left", "kicked"):
+        await asyncio.to_thread(grp_delete, key)
+        return
+    if new not in ("member", "administrator") or is_main_group(chat):
+        return
+    _grp_cache.setdefault(key, 0)
+    await asyncio.to_thread(grp_upsert, key, chat.title)
+    try:
+        await ctx.bot.send_message(chat.id, GROUP_NOTICE, reply_markup=join_markup())
+    except Exception:
+        log.warning("join notice failed", exc_info=True)
+    who = ev.from_user
+    by = f"{who.full_name} (@{who.username})" if who and who.username else (who.full_name if who else "؟")
+    for admin in ADMIN_IDS:
+        try:
+            await ctx.bot.send_message(
+                admin,
+                f"🆕 انضاف البوت لجروب جديد\n\nالاسم: {chat.title}\nالآيدي: {chat.id}\nالي ضافه: {by}\nالأوامر: ⛔ معطلة",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⚙️ إدارة", callback_data=f"gp:v:{chat.id}")]]
+                ),
+            )
+        except Exception:
+            pass
+
+
+async def _gp_show(q, text, markup):
+    try:
+        await q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        await q.message.reply_text(text, reply_markup=markup)
+
+
+def _gp_list_view():
+    rows = grp_all()
+    if not rows:
+        return "ما في جروبات حالياً (غير قروب جنشن عرب).", InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔄 تحديث", callback_data="gp:list")]]
+        )
+    kb = [
+        [InlineKeyboardButton(("✅ " if en else "⛔ ") + (title or cid)[:40], callback_data=f"gp:v:{cid}")]
+        for cid, title, en in rows
+    ]
+    kb.append([InlineKeyboardButton("🔄 تحديث", callback_data="gp:list")])
+    return "الجروبات اللي البوت داخل فيها:\n✅ مفعّل   ⛔ معطّل", InlineKeyboardMarkup(kb)
+
+
+async def _gp_detail(q, ctx, cid):
+    rows = {str(c): (t, e) for c, t, e in await asyncio.to_thread(grp_all)}
+    if cid not in rows:
+        await _gp_show(q, "هذا الجروب ما عاد موجود.", InlineKeyboardMarkup(
+            [[InlineKeyboardButton("⬅️ رجوع", callback_data="gp:list")]]))
+        return
+    title, en = rows[cid]
+    members = "؟"
+    try:
+        members = await ctx.bot.get_chat_member_count(int(cid))
+    except Exception:
+        pass
+    text = f"👥 {title}\nالآيدي: {cid}\nالأعضاء: {members}\nالأوامر: {'✅ مفعّلة' if en else '⛔ معطّلة'}"
+    kb = [
+        [InlineKeyboardButton("⛔ تعطيل الأوامر" if en else "✅ تفعيل الأوامر", callback_data=f"gp:t:{cid}")],
+        [InlineKeyboardButton("✉️ إرسال رسالة للجروب", callback_data=f"gp:m:{cid}")],
+        [InlineKeyboardButton("🚪 إخراج البوت", callback_data=f"gp:l:{cid}")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="gp:list")],
+    ]
+    await _gp_show(q, text, InlineKeyboardMarkup(kb))
+
+
+async def gp_callback(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = upd.callback_query
+    if not _is_admin(upd):
+        await q.answer("للأدمن فقط", show_alert=True)
+        return
+    await q.answer()
+    parts = q.data.split(":", 2)
+    act = parts[1]
+    cid = parts[2] if len(parts) > 2 else ""
+    if act == "list":
+        text, kb = await asyncio.to_thread(_gp_list_view)
+        await _gp_show(q, text, kb)
+    elif act == "v":
+        await _gp_detail(q, ctx, cid)
+    elif act == "t":
+        cur = _grp_cache.get(cid, 0)
+        await asyncio.to_thread(grp_set_enabled, cid, not cur)
+        await _gp_detail(q, ctx, cid)
+    elif act == "m":
+        ctx.user_data["gp_send"] = cid
+        await _gp_show(
+            q,
+            "اكتب الحين الرسالة اللي تبي أرسلها للجروب (أو /cancel للإلغاء).",
+            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ إلغاء", callback_data=f"gp:v:{cid}")]]),
+        )
+    elif act == "l":
+        await _gp_show(
+            q,
+            "متأكد تبي البوت يطلع من هذا الجروب؟",
+            InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton("✅ أي اطلع", callback_data=f"gp:ly:{cid}"),
+                    InlineKeyboardButton("❌ لا", callback_data=f"gp:v:{cid}"),
+                ]]
+            ),
+        )
+    elif act == "ly":
+        try:
+            await ctx.bot.leave_chat(int(cid))
+        except Exception:
+            log.warning("leave failed", exc_info=True)
+        await asyncio.to_thread(grp_delete, cid)
+        text, kb = await asyncio.to_thread(_gp_list_view)
+        await _gp_show(q, "🚪 طلع البوت من الجروب.\n\n" + text, kb)
+
+
+async def gp_send_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """رسالة الأدمن في الخاص بعد ما يضغط (إرسال رسالة للجروب)"""
+    if not _is_admin(upd) or not upd.message or not upd.message.text:
+        return
+    cid = ctx.user_data.get("gp_send")
+    if not cid:
+        return
+    text = upd.message.text
+    ctx.user_data.pop("gp_send", None)
+    if text.strip().startswith("/cancel"):
+        await upd.message.reply_text("تم الإلغاء.")
+        raise ApplicationHandlerStop
+    try:
+        await ctx.bot.send_message(int(cid), text)
+        await upd.message.reply_text("✅ انرسلت الرسالة للجروب.")
+    except Exception as e:
+        await upd.message.reply_text(f"ما قدرت أرسل: {e}")
+    raise ApplicationHandlerStop
+
+
+async def cmd_groups(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd) or upd.effective_chat.type != "private":
+        return
+    text, kb = await asyncio.to_thread(_gp_list_view)
+    await upd.message.reply_text(text, reply_markup=kb)
+
+
 def panel_markup(owner):
     return InlineKeyboardMarkup(
         [
@@ -2691,6 +2985,7 @@ def panel_markup(owner):
                 InlineKeyboardButton("📋 الشخصيات المعدلة", callback_data=f"pn:list:{owner}"),
                 InlineKeyboardButton("🔎 تعديل برقم", callback_data=f"pn:byid:{owner}"),
             ],
+            [InlineKeyboardButton("👥 الجروبات", callback_data="gp:list")],
         ]
     )
 
@@ -3153,8 +3448,21 @@ def main():
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS فاضي: أوامر التعديل ما راح تشتغل")
 
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .concurrent_updates(True)
+        .build()
+    )
 
+    app.add_handler(TypeHandler(Update, group_gate), group=-3)
+    app.add_handler(
+        MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, gp_send_flow), group=-2
+    )
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(gp_callback, pattern=r"^gp:"))
+    app.add_handler(CommandHandler("groups", cmd_groups))
     # خطوات إضافة/حذف الردود (group=-1 عشان تشتغل قبل باقي الهاندلرز)
     app.add_handler(MessageHandler(filters.ALL, admin_flow), group=-1)
 
