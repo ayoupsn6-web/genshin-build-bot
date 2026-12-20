@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import html
 import io
 import json
 import logging
@@ -3332,7 +3333,7 @@ async def guide_rating_flow(q, ctx, parts):
     )
     g = guide_link.grade_rows(rows, overall)
     try:
-        await board_note(aid, uid, (data.get("playerInfo") or {}).get("nickname"), overall, g)
+        await board_note(aid, uid, (data.get("playerInfo") or {}).get("nickname"), overall, g, rows)
     except Exception:
         log.exception("board note failed")
     await ctx.bot.send_photo(chat_id, photo=img, caption=f"🎯 تقييم بلد {name}: {g} ({overall:.0f}%)")
@@ -3367,8 +3368,11 @@ async def guide_rating_flow(q, ctx, parts):
     )
     ct_ = getattr(q.message.chat, "type", "")
     ex_rows, cur = [], []
-    for act_, feat_, lab_ in (("need", "need", "🎯 وش ينقصني"), ("why", "why", "❓ ليش مو A؟"),
+    next_g = _NEXT_GRADE.get(g, (None,))[0]  # C→B، B→A، A→S، وإذا S ما يطلع الزر
+    for act_, feat_, lab_ in (("need", "need", "🎯 وش ينقصني"), ("why", "why", f"❓ ليش مو {next_g}؟"),
                               ("gear", "gearwarn", "🔧 القطع"), ("top", "board", "🏆 المتصدرين")):
+        if act_ == "why" and not next_g:
+            continue
         if beta_ok(feat_, uid_req, ct_):
             cur.append(InlineKeyboardButton(lab_, callback_data=f"bx:{aid}:{uid}:{act_}:{uid_req}"))
             if len(cur) == 2:
@@ -3396,7 +3400,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "bm": 5}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3526,14 +3530,14 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await ctx.bot.send_message(q.message.chat_id, "صار خطأ، جرب مرة ثانية.")
         return
 
-    if kind in ("bx", "bm"):
-        feat = "team" if kind == "bm" else _BX.get(parts[3], "")
+    if kind == "bx":
+        feat = _BX.get(parts[3], "")
         ct = getattr(q.message.chat, "type", "")
         if not (feat and guide_link.enabled() and rating_allowed(q.from_user.id, ct) and beta_ok(feat, q.from_user.id, ct)):
             await q.answer("هذي الميزة مو متاحة الحين.", show_alert=True)
             return
         try:
-            await asyncio.wait_for(beta_team(q, ctx, parts) if kind == "bm" else beta_extra(q, ctx, parts), 100)
+            await asyncio.wait_for(beta_extra(q, ctx, parts), 100)
         except BetaErr as e:
             await ctx.bot.send_message(q.message.chat_id, str(e))
         except asyncio.TimeoutError:
@@ -3612,8 +3616,6 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                             _b.append(InlineKeyboardButton("⚖️ مقارنة", callback_data=f"bc:{aid}:{uid}:0:{q.from_user.id}"))
                         if beta_ok("whatif", q.from_user.id, _ct):
                             _b.append(InlineKeyboardButton("🔮 ماذا لو", callback_data=f"bw:{aid}:{uid}:0:{q.from_user.id}"))
-                        if beta_ok("team", q.from_user.id, _ct):
-                            _b.append(InlineKeyboardButton("👥 فريق", callback_data=f"bm:{uid}:-:s:{q.from_user.id}"))
                         if _b:
                             rows_.append(_b)
                     if q.from_user.id in ADMIN_IDS:
@@ -4947,12 +4949,11 @@ BETA_FEATS = {
     "compare": "⚖️ مقارنة بلدين",
     "whatif": "🔮 ماذا لو (كونست/ريفاين)",
     "need": "🎯 وش ينقصني",
-    "why": "❓ ليش مو A؟",
+    "why": "❓ ليش مو الدرجة اللي بعدها؟",
     "gearwarn": "🔧 تحذير القطع الغلط",
-    "team": "👥 تقييم الفريق",
     "board": "🏆 متصدرين القروب",
 }
-BETA_PUBLIC = {"compare", "whatif", "need", "why", "gearwarn", "team", "board"}  # ميزات المستخدمين
+BETA_PUBLIC = {"compare", "whatif", "need", "why", "gearwarn", "board"}  # ميزات المستخدمين
 _errlog = []
 _board = {}  # aid -> {uid: {n, o, g, t}}
 BETA_MODES = {"test": "🧪 تجربة (أنا)", "on": "🌍 عام (الكل)", "off": "⛔ مقفلة"}
@@ -5341,7 +5342,7 @@ async def beta_compare_start(q, ctx, parts):
     await ctx.bot.send_message(
         q.message.chat_id,
         f"⚖️ مقارنة بلد {char_name(aid)}\n\nأرسل UID اللاعب الثاني (9 أرقام) وأقارن بلدك ببلده لنفس الشخصية.\n"
-        "لازم تكون الشخصية في فاترينته ومفعّل إظهار التفاصيل." + CANCEL_HINT)
+        "لازم تكون الشخصية ظاهرة في Profile حقه ومفعّل إظهار التفاصيل." + CANCEL_HINT)
 
 
 async def beta_compare_text(upd, ctx, st):
@@ -5372,7 +5373,7 @@ async def beta_compare_text(upd, ctx, st):
             await m.reply_text("ما لقيت شخصيتك. اكتب حسابي من جديد.")
             return
         if not other:
-            await m.reply_text("هذا اللاعب ما عنده الشخصية في فاترينته (أو التفاصيل مخفية).")
+            await m.reply_text("هذا اللاعب ما عنده الشخصية في Profile حقه (أو التفاصيل مخفية).")
             return
         a, b = await asyncio.gather(eval_core(aid, mine), eval_core(aid, other))
     except BetaErr as e:
@@ -5413,33 +5414,65 @@ async def beta_compare_text(upd, ctx, st):
 
 
 # ---------- 🏆 متصدرين القروب ----------
-async def board_note(aid, game_uid, nickname, overall, grade):
-    """يسجل آخر درجة للاعب على الشخصية (بالاسم داخل اللعبة بس، بدون UID في العرض). ما يسجل إلا إذا الميزة مو مقفلة"""
+def _power(rows):
+    """درجة القوة = متوسط (ستاتك / المطلوب) بدون سقف 100%، فكل ما زدت على المطلوب ترتفع. الكريت ريت ما يحسب فوق 100"""
+    rs = []
+    for r in rows:
+        a = min(r["actual"], 100) if r["stat"] == "CR" else r["actual"]
+        rs.append(a / r["lo"] if r["lo"] > 0 else 1.0)
+    return round(sum(rs) / len(rs) * 100, 1) if rs else 0.0
+
+
+async def board_note(aid, game_uid, nickname, overall, grade, rows=None):
+    """يسجل آخر بلد للاعب على الشخصية (الاسم داخل اللعبة بس). ما يسجل إلا إذا الميزة مو مقفلة"""
     if beta_feat_mode("board") == "off":
         return
     d = _board.setdefault(str(aid), {})
-    d[str(game_uid)] = {"n": (nickname or "؟")[:24], "o": round(float(overall), 1), "g": grade, "t": int(time.time())}
+    e = {"n": (nickname or "؟")[:24], "o": round(float(overall), 1), "g": grade, "t": int(time.time())}
+    if rows:
+        e["p"] = _power(rows)
+        e["s"] = {r["stat"]: [round(r["actual"], 1), round(r["lo"], 1)] for r in rows}
+    d[str(game_uid)] = e
     if len(d) > 40:
-        for k in sorted(d, key=lambda x: d[x]["o"])[:len(d) - 40]:
+        for k in sorted(d, key=lambda x: d[x].get("p", d[x]["o"]))[:len(d) - 40]:
             d.pop(k, None)
     await _persist("beta_board", _board)
 
 
+def _board_table(e):
+    """جدول إنجليزي: المطلوب على اليسار وكم وصلت على اليمين"""
+    st = e.get("s") or {}
+    if not st:
+        return ""
+    lab = {k: guide_link.STAT_LABEL.get(k, k) for k in st}
+    w = max(len(v) for v in lab.values())
+    lines = [f"{'Stat'.ljust(w)}  {'Need':>7}  {'Has':>7}"]
+    for k, (a, lo) in st.items():
+        lines.append(f"{lab[k].ljust(w)}  {guide_link.fmt(k, lo):>7}  {guide_link.fmt(k, a):>7}")
+    return "<pre>" + html.escape("\n".join(lines)) + "</pre>"
+
+
 def board_text(aid, my_uid):
+    """رسالة HTML: أول 3 مراكز بجدول، وبعدين سطر واحد لمركزك إذا مو بينهم"""
     d = _board.get(str(aid)) or {}
     if not d:
-        return f"🏆 لسه ما في أحد قيّم بلد {char_name(aid)}. كن أول واحد!"
-    ranked = sorted(d.items(), key=lambda kv: -kv[1]["o"])
-    lines = [f"🏆 أفضل بلدات {char_name(aid)} في القروب\n"]
+        return f"🏆 لسه ما في أحد قيّم بلد {html.escape(char_name(aid))}. كن أول واحد!"
+    ranked = sorted(d.items(), key=lambda kv: -kv[1].get("p", kv[1]["o"]))
     medals = ["🥇", "🥈", "🥉"]
-    for i, (u, v) in enumerate(ranked[:10]):
-        me = " ← أنت" if u == str(my_uid) else ""
-        lines.append(f"{medals[i] if i < 3 else str(i + 1) + '.'} {en(v['n'])} — {v['g']} ({v['o']:.0f}%){me}")
+    out = [f"🏆 <b>أفضل بلدات {html.escape(char_name(aid))} في القروب</b>\n"]
+    for i, (u, v) in enumerate(ranked[:3]):
+        me = "  ← أنت" if u == str(my_uid) else ""
+        power = f" · Power {v['p']:.0f}%" if "p" in v else ""
+        out.append(f"{medals[i]} <b>{html.escape(v['n'])}</b>  {v['g']} {v['o']:.0f}%{power}{me}")
+        out.append(_board_table(v))
     pos = next((i for i, (u, _v) in enumerate(ranked) if u == str(my_uid)), None)
-    if pos is not None and pos >= 10:
-        lines.append(f"\nترتيبك: {pos + 1} من {len(ranked)}")
-    lines.append("\nالدرجة تتحدث كل ما تقيّم بلدك من جديد.")
-    return "\n".join(lines)
+    if pos is not None and pos >= 3:
+        mine = ranked[pos][1]
+        out.append(f"ترتيبك: <b>{pos + 1}</b> من {len(ranked)}  ({mine['g']} {mine['o']:.0f}%)")
+    elif pos is None:
+        out.append(f"عدد المقيّمين: {len(ranked)}. قيّم بلدك عشان تدخل الترتيب.")
+    out.append("\nالترتيب حسب زيادة ستاتك على المطلوب (Power)، مو بس اكتمالها.")
+    return "\n".join(x for x in out if x)
 
 
 # ---------- ❓ ليش مو A؟  /  🎯 وش ينقصني ----------
@@ -5524,7 +5557,7 @@ async def beta_extra(q, ctx, parts):
     await q.answer("⏳")
     cid = q.message.chat_id
     if act == "top":
-        await ctx.bot.send_message(cid, board_text(aid, uid))
+        await ctx.bot.send_message(cid, board_text(aid, uid), parse_mode="HTML")
         return
     await _beta_prep()
     avatar = await _beta_get_avatar(uid, aid)
@@ -5535,101 +5568,6 @@ async def beta_extra(q, ctx, parts):
     name = char_name(aid)
     txt = {"why": why_text, "need": need_text, "gear": gear_warn_text}[act](res, name)
     await ctx.bot.send_message(cid, txt)
-
-
-# ---------- 👥 تقييم الفريق ----------
-def _team_markup(avs, uid, sel, owner):
-    rows, row = [], []
-    for i, a in enumerate(avs[:8]):
-        mark = "✅ " if str(i) in sel else ""
-        row.append(InlineKeyboardButton(mark + char_name(a.get("avatarId"))[:14],
-                                        callback_data=f"bm:{uid}:{sel or '-'}:t{i}:{owner}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    n = len(sel)
-    if n >= 2:
-        rows.append([InlineKeyboardButton(f"▶️ احسب الفريق ({n})", callback_data=f"bm:{uid}:{sel}:go:{owner}")])
-    return InlineKeyboardMarkup(rows)
-
-
-async def beta_team(q, ctx, parts):
-    """bm:{uid}:{sel}:{k}:{owner}  k = s (بداية) | tN (تبديل شخصية) | go (احسب)"""
-    uid, sel, k = parts[1], ("" if parts[2] == "-" else parts[2]), parts[3]
-    await q.answer()
-    data = await _stage("enka", fetch_player(uid), 30)
-    avs = data.get("avatarInfoList") or []
-    if len(avs) < 2:
-        await ctx.bot.send_message(q.message.chat_id, "لازم تكون عندك شخصيتين على الأقل في الفاترينة.")
-        return
-    if k.startswith("t") and k[1:].isdigit():
-        i = k[1:]
-        sel = sel.replace(i, "") if i in sel else (sel + i if len(sel) < 4 else sel)
-        sel = "".join(sorted(sel))
-    if k != "go":
-        text = "👥 تقييم الفريق\n\nاختر من 2 إلى 4 شخصيات من فاترينتك، وبعدين اضغط احسب."
-        markup = _team_markup(avs, uid, sel, q.from_user.id)
-        if k == "s":
-            await ctx.bot.send_message(q.message.chat_id, text, reply_markup=markup)
-        else:
-            try:
-                await q.message.edit_reply_markup(reply_markup=markup)
-            except Exception:
-                pass
-        return
-    members = [avs[int(i)] for i in sel if i.isdigit() and int(i) < len(avs)]
-    if len(members) < 2:
-        await ctx.bot.send_message(q.message.chat_id, "اختر شخصيتين على الأقل.")
-        return
-    await _beta_prep()
-    ev, skipped = [], []
-    for a in members:
-        aid = str(a.get("avatarId"))
-        try:
-            ev.append((aid, a, await eval_core(aid, a)))
-        except BetaErr:
-            skipped.append(char_name(aid))
-    if len(ev) < 2:
-        await ctx.bot.send_message(q.message.chat_id, "ما قدرت أقيّم شخصيتين على الأقل (ينقصهم ستات من ساندوني أو بيانات جديدة).")
-        return
-    # البفات اللي تقول "لكل الفريق" تروح لباقي الأعضاء (نفس المصدر ما يتكرر)
-    lines = ["👥 تقييم الفريق (مع بفات بعض)", ""]
-    weakest = None
-    for aid, a, r in ev:
-        own = {(b["src"], b["stat"]) for b in r["found"]}
-        shared, seen = [], set()
-        for aid2, _a2, r2 in ev:
-            if aid2 == aid:
-                continue
-            for b in r2["found"]:
-                if b.get("team") and not b.get("pool") and not b.get("conv"):
-                    base_src = b["src"]
-                    key = (base_src, b["stat"])
-                    if key in own or key in seen:
-                        continue
-                    seen.add(key)
-                    shared.append(dict(b, src=f"{char_name(aid2)}: {base_src}", uncertain=False))
-        rows2, ov2 = guide_link.evaluate_stats(r["fp"], r["targets"], r["found"] + shared)
-        g2 = guide_link.grade_rows(rows2, ov2)
-        d = ov2 - r["overall"]
-        lines.append(f"• {char_name(aid)}: {r['grade']} ({r['overall']:.0f}%) ← {g2} ({ov2:.0f}%)" + (f"  (+{d:.0f})" if d >= 0.5 else ""))
-        added = []
-        for row in rows2:
-            for s_ in row["srcs"]:
-                if ": " in s_["src"] and s_["amt"] > 0:
-                    added.append(f"{en(s_['src'])} → {row['stat']} +{_fmtv(row['stat'], s_['amt'])}")
-        for t in added[:3]:
-            lines.append(f"   ＋ {t}")
-        if weakest is None or ov2 < weakest[0]:
-            weakest = (ov2, char_name(aid))
-    if weakest:
-        lines.append(f"\n🔻 أضعف حلقة: {weakest[1]} ({weakest[0]:.0f}%)")
-    if skipped:
-        lines.append("ما انحسبوا: " + "، ".join(skipped))
-    lines.append("\nالبفات المتبادلة تشمل اللي نصها \"كل أعضاء الفريق\" بس (بدون شروط عنصر)، وما تتكرر لو نفس المصدر عند أكثر من واحد.")
-    await ctx.bot.send_message(q.message.chat_id, "\n".join(lines))
 
 
 async def cmd_panel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
