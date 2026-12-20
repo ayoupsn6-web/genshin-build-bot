@@ -9,6 +9,8 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
+
+import guide_link
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -3184,6 +3186,198 @@ async def rating_flow(q, ctx, parts):
     )
 
 
+# ----------------------------------------------------------------------
+# تقييم البلد (Build Rating): يقارن ستات الشخصية بالستات المطلوبة من بوت ساندوني
+# الربط عن طريق guide_link.py (نسخة JSON للقراءة فقط، بدون قاعدة مشتركة)
+# ----------------------------------------------------------------------
+def _guide_save(txt):
+    set_setting(guide_link.SETTING_KEY, txt)  # نسخة احتياطية في قاعدة هذا البوت
+
+
+async def guide_ensure(force=False):
+    """يحدّث بيانات ساندوني إذا انتهت صلاحيتها. يرجع (نجح؟, رسالة)"""
+    if not guide_link.enabled():
+        return False, "الربط مو مفعّل"
+    return await asyncio.to_thread(guide_link.refresh_sync, _guide_save, force)
+
+
+def _guide_restore():
+    txt = _settings.get(guide_link.SETTING_KEY)
+    if txt and guide_link.restore_from_text(txt):
+        log.info("guide snapshot restored: %s chars", guide_link.snapshot_info()["count"])
+
+
+def equipped_sets(arts):
+    out = {}
+    for a in arts:
+        h = (a.get("flat") or {}).get("setNameTextMapHash")
+        n = (_store["loc"] or {}).get(str(h)) if h is not None else None
+        if n:
+            out[n] = out.get(n, 0) + 1
+    return out
+
+
+_BAR_COL = {"ok": (130, 235, 150), "over": (255, 214, 120), "near": (255, 190, 90), "low": (255, 120, 110)}
+
+
+def render_build_rating(rows, overall, name_latin, level, cons, element, source_note):
+    """بطاقة تقييم البلد: شريط لكل ستات (الفعلي مقابل المطلوب) + الدرجة الإجمالية"""
+    from PIL import Image, ImageDraw
+
+    W, ROW, TOP = 1100, 104, 190
+    H = TOP + ROW * len(rows) + 200
+    GOLD, WHITE, LILAC = (255, 214, 120), (245, 242, 255), (190, 180, 235)
+    GCOL = {"S": (255, 200, 80), "A": (175, 135, 255), "B": (90, 165, 255), "C": (150, 150, 170)}
+    im = Image.new("RGB", (W, H))
+    dd = ImageDraw.Draw(im)
+    for y in range(H):
+        t = y / H
+        dd.line([(0, y), (W, y)], fill=(int(44 - 16 * t), int(34 - 12 * t), int(92 - 40 * t)))
+    d = ImageDraw.Draw(im, "RGBA")
+    d.text((50, 40), "Build Rating", font=_gfont(56, "bold"), fill=WHITE)
+    sub = [s for s in (name_latin, f"Lv. {level}", f"C{cons}", _ELEM_EN.get(element or "", "")) if s]
+    d.text((50, 112), "  •  ".join(sub), font=_gfont(30, "semi"), fill=LILAC)
+    d.text((50, 150), source_note, font=_gfont(24, "semi"), fill=(190, 180, 235, 200))
+    y = TOP
+    for r in rows:
+        col = _BAR_COL[r["status"]]
+        d.rounded_rectangle((40, y, W - 40, y + ROW - 10), radius=22, fill=(255, 255, 255, 26),
+                            outline=(255, 255, 255, 40), width=2)
+        d.text((70, y + 30), guide_link.STAT_LABEL.get(r["stat"], r["stat"]), font=_gfont(32, "bold"), fill=WHITE, anchor="lm")
+        tgt = guide_link.fmt(r["stat"], r["lo"]) + ("+" if not r["hi"] else "")
+        if r["hi"]:
+            tgt = f"{guide_link.fmt(r['stat'], r['lo'])} - {guide_link.fmt(r['stat'], r['hi'])}"
+        d.text((W - 70, y + 30), f"{guide_link.fmt(r['stat'], r['actual'])}", font=_gfont(36, "bold"), fill=col, anchor="rm")
+        d.text((W - 70 - 200, y + 30), f"target {tgt}", font=_gfont(24, "semi"), fill=LILAC, anchor="rm")
+        bx0, bx1, by = 70, W - 70, y + 62
+        d.rounded_rectangle((bx0, by, bx1, by + 16), radius=8, fill=(255, 255, 255, 36))
+        fw = max(int((bx1 - bx0) * min(r["actual"] / r["lo"], 1.0)) if r["lo"] else 0, 0)
+        if fw > 16:
+            d.rounded_rectangle((bx0, by, bx0 + fw, by + 16), radius=8, fill=col + (255,))
+        y += ROW
+    g = guide_link.grade_rows(rows, overall)
+    d.rounded_rectangle((40, y + 5, W - 40, y + 175), radius=22, fill=(255, 214, 120, 40),
+                        outline=(255, 214, 120, 140), width=3)
+    d.ellipse((70, y + 25, 200, y + 155), fill=(*GCOL[g], 255))
+    d.text((135, y + 92), g, font=_gfont(96, "bold"), fill=(40, 30, 70), anchor="mm")
+    d.text((235, y + 55), "Build score", font=_gfont(30, "semi"), fill=LILAC, anchor="lm")
+    d.text((235, y + 112), f"{overall:.0f}%", font=_gfont(60, "bold"), fill=GOLD, anchor="lm")
+    return pil_to_jpeg(im)
+
+
+def _guide_stat_notes(rows):
+    notes = []
+    for r in rows:
+        lab = en(guide_link.STAT_LABEL.get(r["stat"], r["stat"]))
+        a, lo = guide_link.fmt(r["stat"], r["actual"]), guide_link.fmt(r["stat"], r["lo"])
+        miss = guide_link.fmt(r["stat"], max(r["lo"] - r["actual"], 0))
+        if r["status"] == "low":
+            notes.append(("⚠️", f"{lab}: {en(a)} والمطلوب {en(lo + '+')} (ناقصك {en(miss)})."))
+        elif r["status"] == "near":
+            notes.append(("🟡", f"{lab}: {en(a)} قريب من المطلوب {en(lo + '+')} (ناقصك {en(miss)})."))
+        elif r["status"] == "over":
+            notes.append(("⚠️", f"{lab}: {en(a)} فوق 100%، الزايد مهدور، وجّه الرولات لغيره."))
+    if rows and not notes:
+        notes.append(("✅", "كل الستات المطلوبة واصلة."))
+    return notes
+
+
+def _guide_gear_notes(checks):
+    out = []
+    for lvl, kind, info in checks:
+        ic = "✅" if lvl == "ok" else "⚠️"
+        if kind == "weapon":
+            if lvl == "ok":
+                out.append((ic, f"السلاح {en(info['name'])} ضمن الموصى بها (رقم {info['rank']})."))
+            else:
+                out.append((ic, f"السلاح {en(info['name'])} مو ضمن قائمة الموصى بها (مو بالضرورة سيئ)."))
+        elif kind == "sets":
+            names = "، ".join(en(n) for n in info["names"])
+            if lvl == "ok":
+                out.append((ic, f"طقم القطع ({names}) ضمن الموصى به."))
+            else:
+                out.append((ic, f"طقم ({names}) مو ضمن الأطقم الموصى بها."))
+        elif kind == "main":
+            L = guide_link.CAT_LABEL
+            want = " / ".join(en(L.get(w, w)) for w in info["want"])
+            have = en(L.get(info["have"], info["have"]))
+            if lvl == "ok":
+                out.append((ic, f"{en(info['slot'])}: الستات الرئيسي {have} مناسب."))
+            else:
+                out.append((ic, f"{en(info['slot'])}: الستات الرئيسي {have} والموصى به {want}."))
+    return out
+
+
+async def guide_rating_flow(q, ctx, parts):
+    """g:{aid}:{uid}::{owner} → تقييم بلد الشخصية على حسب الستات المطلوبة (من ساندوني)"""
+    aid, uid = parts[1], parts[2]
+    chat_id = q.message.chat_id
+    await q.answer("⏳ جاري تقييم البلد...")
+    await load_store()
+    ok, msg = await guide_ensure()
+    snap = guide_link.snapshot_info()
+    if not snap["count"]:
+        log.warning("guide link unavailable: %s", msg)
+        await ctx.bot.send_message(chat_id, "ربط بوت ساندوني ما اشتغل الحين، جرب بعد شوي.")
+        return
+    if not ok:
+        log.warning("guide refresh failed, using cached copy: %s", msg)
+    data = await fetch_player(uid)
+    avatar = next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
+    if not avatar:
+        await ctx.bot.send_message(chat_id, "ما لقيت بيانات الشخصية. اكتب حسابي من جديد.")
+        return
+    name = char_name(aid)
+    char = guide_link.find(aid, char_name_en(aid))
+    targets = guide_link.parse_targets(char) if char else []
+    if not targets:
+        await ctx.bot.send_message(
+            chat_id,
+            f"ما عندي ستات مطلوبة لـ{name} في بوت ساندوني للحين.\n"
+            "تقدر تستخدم ⭐ تقييم القطع بدالها.",
+        )
+        return
+    fp = avatar.get("fightPropMap") or {}
+    rows, overall = guide_link.evaluate_stats(fp, targets)
+    element = ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
+    if element in (None, "None"):
+        element = None
+    cons = len(avatar.get("talentIdList") or [])
+    lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
+    img = await asyncio.to_thread(
+        render_build_rating, rows, overall, name if name.isascii() else "", lvl, cons, element,
+        "Compared with target stats from the Sandrone guide",
+    )
+    g = guide_link.grade_rows(rows, overall)
+    await ctx.bot.send_photo(chat_id, photo=img, caption=f"🎯 تقييم بلد {name}: {g} ({overall:.0f}%)")
+
+    notes = _guide_stat_notes(rows)
+    if char.get("published"):  # الأسلحة والقطع نستخدمها بس إذا الدليل منشور (مكتمل)
+        weapon, arts = split_equipment(avatar)
+        mains = {}
+        for a in arts:
+            f = a.get("flat") or {}
+            if f.get("equipType"):
+                mains[f["equipType"]] = (f.get("reliquaryMainstat") or {}).get("mainPropId", "")
+        checks = guide_link.check_gear(char, weapon_name(weapon) if weapon else "", equipped_sets(arts), mains)
+        notes += _guide_gear_notes(checks)
+    body = "\n\n".join(f"{ic} {t}" for ic, t in notes)
+    await ctx.bot.send_message(
+        chat_id,
+        f"ملاحظات على بلد {name}:\n\n{body}\n\n"
+        "الدرجة تعتمد على قرب ستاتك من الأرقام المطلوبة (الكل بنفس الوزن). "
+        "الأسلحة والقطع ملاحظات فقط وما تأثر على الدرجة.",
+    )
+
+
+async def cmd_syncguide(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/syncguide = سحب بيانات ساندوني الحين (للأدمن)"""
+    if not _is_admin(upd):
+        return
+    ok, msg = await guide_ensure(force=True)
+    await upd.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+
 async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = upd.callback_query
     parts = (q.data or "").split(":")
@@ -3191,7 +3385,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "r": 5, "rtc": 2}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "r": 5, "g": 5, "rtc": 2}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3207,6 +3401,19 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.message.delete()
         except Exception:
             pass
+        return
+    if kind == "g":
+        if not (guide_link.enabled() and rating_allowed(q.from_user.id, getattr(q.message.chat, "type", ""))):
+            await q.answer("تقييم البلد مو متاح الحين.", show_alert=True)
+            return
+        try:
+            await guide_rating_flow(q, ctx, parts)
+        except EnkaError as e:
+            await q.answer()
+            await ctx.bot.send_message(q.message.chat_id, e.arabic())
+        except Exception:
+            log.exception("guide rating failed")
+            await q.answer("صار خطأ، جرب مرة ثانية.", show_alert=True)
         return
     if kind == "r":
         if not rating_allowed(q.from_user.id, getattr(q.message.chat, "type", "")):
@@ -3312,6 +3519,11 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                             "⭐ تقييم القطع",
                             callback_data=f"r:{aid}:{uid}::{q.from_user.id}",
                         )])
+                        if guide_link.enabled():
+                            rows_.append([InlineKeyboardButton(
+                                "🎯 تقييم البلد",
+                                callback_data=f"g:{aid}:{uid}::{q.from_user.id}",
+                            )])
                     if q.from_user.id in ADMIN_IDS:
                         rows_.append([InlineKeyboardButton(
                             "⚙️ تعديل الشخصية",
@@ -3403,6 +3615,8 @@ HELP_ADMIN = (
     "يحذف تعديلات الشخصية (الاسم والتشيبي).\n\n"
     "▫️ /myid\n"
     "يعرض آيديك (تحطه في ADMIN_IDS).\n\n"
+    "▫️ /syncguide\n"
+    "يسحب بيانات بوت ساندوني الحين (الستات المطلوبة لتقييم البلد).\n\n"
     "💡 التعديلات تتحفظ في القاعدة وتشتغل فوراً. "
     "إذا استخدمت SQLite على Render المجاني ممكن تضيع مع إعادة النشر، "
     "فالأفضل PostgreSQL."
@@ -4232,6 +4446,9 @@ async def newchar_loop(app):
 async def post_init(app):
     _BOT[0] = app.bot
     app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
+    if guide_link.enabled():
+        _guide_restore()
+        app.bot_data["guide_task"] = asyncio.create_task(guide_ensure(force=True))
 
 
 async def cmd_panel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4301,6 +4518,7 @@ def main():
     app.add_handler(CommandHandler("panel", cmd_panel))
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("rating", cmd_rating))
+    app.add_handler(CommandHandler("syncguide", cmd_syncguide))
     app.add_handler(CommandHandler("setname", cmd_setname))
     app.add_handler(CommandHandler("delchar", cmd_delchar))
     app.add_handler(CommandHandler("chars", cmd_chars))
