@@ -2820,11 +2820,18 @@ def _guide_restore():
         log.info("guide snapshot restored: %s chars", guide_link.snapshot_info()["count"])
 
 
+# أسماء أطقم جديدة يدوية: رقم الهاش -> الاسم الإنجليزي (إذا طلع لك Unknown set 123 في التقييم)
+EXTRA_SET_NAMES = {}
+
+
 def equipped_sets(arts):
     out = {}
     for a in arts:
         h = (a.get("flat") or {}).get("setNameTextMapHash")
         n = (_store["loc"] or {}).get(str(h)) if h is not None else None
+        if not n and h is not None:
+            # طقم جديد ما وصل اسمه لمصادر الأسماء: نعده باسم مؤقت عشان ما يضيع، ونعرضه عشان نضيفه يدوي
+            n = EXTRA_SET_NAMES.get(str(h)) or f"Unknown set {h}"
         if n:
             out[n] = out.get(n, 0) + 1
     return out
@@ -2833,12 +2840,33 @@ def equipped_sets(arts):
 _BAR_COL = {"ok": (130, 235, 150), "over": (255, 214, 120), "near": (255, 190, 90), "low": (255, 120, 110)}
 
 
+_SRC_COLORS = [(90, 170, 255), (255, 150, 90), (255, 120, 190), (185, 140, 255),
+               (80, 225, 225), (255, 235, 120), (150, 200, 255), (255, 175, 150)]
+
+
 def render_build_rating(rows, overall, name_latin, level, cons, element, source_note):
-    """بطاقة تقييم البلد: شريط لكل ستات (الفعلي مقابل المطلوب) + الدرجة الإجمالية"""
+    """بطاقة تقييم البلد: شريط لكل ستات. الستات العادية بلونها، وكل مصدر بف (سلاح/طقم/بسيف...) بلون مختلف"""
     from PIL import Image, ImageDraw
 
+    # تجميع البفات لكل صف حسب المصدر + لون ثابت لكل مصدر عبر الصورة كلها
+    colors, legend = {}, []
+    aggs = []
+    for r in rows:
+        agg = {}
+        for sx in r.get("srcs") or []:
+            e = agg.setdefault(sx["src"], {"amt": 0.0, "alt": 0.0, "alt_label": "", "stacks": 1})
+            e["amt"] += sx["amt"]
+            e["alt"] += sx.get("alt") or 0
+            e["alt_label"] = sx.get("alt_label") or e["alt_label"]
+            e["stacks"] = max(e["stacks"], sx.get("stacks") or 1)
+            if sx["src"] not in colors:
+                colors[sx["src"]] = _SRC_COLORS[len(colors) % len(_SRC_COLORS)]
+                legend.append(sx["src"])
+        aggs.append(agg)
+
     W, ROW, TOP = 1100, 104, 190
-    H = TOP + ROW * len(rows) + 200
+    LEG = 34 * len(legend) + (14 if legend else 0)
+    H = TOP + ROW * len(rows) + 200 + LEG
     GOLD, WHITE, LILAC = (255, 214, 120), (245, 242, 255), (190, 180, 235)
     GCOL = {"S": (255, 200, 80), "A": (175, 135, 255), "B": (90, 165, 255), "C": (150, 150, 170)}
     im = Image.new("RGB", (W, H))
@@ -2852,28 +2880,69 @@ def render_build_rating(rows, overall, name_latin, level, cons, element, source_
     d.text((50, 112), "  •  ".join(sub), font=_gfont(30, "semi"), fill=LILAC)
     d.text((50, 150), source_note, font=_gfont(24, "semi"), fill=(190, 180, 235, 200))
     y = TOP
-    for r in rows:
+    for r, agg in zip(rows, aggs):
         col = _BAR_COL[r["status"]]
         d.rounded_rectangle((40, y, W - 40, y + ROW - 10), radius=22, fill=(255, 255, 255, 26),
                             outline=(255, 255, 255, 40), width=2)
         lab = guide_link.STAT_LABEL.get(r["stat"], r["stat"])
         lf = _gfont(32, "bold")
         d.text((70, y + 30), lab, font=lf, fill=WHITE, anchor="lm")
-        if r["buff"] > 0:
-            det = f"{guide_link.fmt(r['stat'], r['panel'])} + {guide_link.fmt(r['stat'], r['buff'])} buff"
-            d.text((70 + d.textlength(lab, font=lf) + 20, y + 32), det, font=_gfont(24, "semi"),
-                   fill=(130, 235, 150), anchor="lm")
+        fm = lambda v: guide_link.fmt(r["stat"], v)  # noqa: E731
+        if agg:
+            # السطر: ستات البروفايل بلون عادي، وكل بف بلون مصدره (والرقم بين قوسين = لو DPS)
+            parts = [(fm(r["panel"]), (225, 220, 250))]
+            for sname, e in agg.items():
+                txt = "+" + fm(e["amt"])
+                if e["stacks"] > 1:
+                    txt += f" (x{e['stacks']})"
+                if e["alt"]:
+                    txt += f" ({fm(e['alt'])} {e['alt_label']})"
+                parts.append((txt, colors[sname]))
+            x0 = int(70 + d.textlength(lab, font=lf) + 20)
+            avail = (W - 70 - 215 - d.textlength("target 0000.0% - 0000.0%", font=_gfont(24, "semi"))) - x0
+            size = 24
+            while size > 14 and sum(d.textlength(p[0] + "  ", font=_gfont(size, "semi")) for p in parts) > avail:
+                size -= 2
+            f = _gfont(size, "semi")
+            x = x0
+            for txt, c in parts:
+                d.text((x, y + 32), txt, font=f, fill=c, anchor="lm")
+                x += d.textlength(txt + "  ", font=f)
         tgt = guide_link.fmt(r["stat"], r["lo"]) + ("+" if not r["hi"] else "")
         if r["hi"]:
             tgt = f"{guide_link.fmt(r['stat'], r['lo'])} - {guide_link.fmt(r['stat'], r['hi'])}"
         d.text((W - 70, y + 30), f"{guide_link.fmt(r['stat'], r['actual'])}", font=_gfont(36, "bold"), fill=col, anchor="rm")
         d.text((W - 70 - 200, y + 30), f"target {tgt}", font=_gfont(24, "semi"), fill=LILAC, anchor="rm")
         bx0, bx1, by = 70, W - 70, y + 62
+        tw = bx1 - bx0
         d.rounded_rectangle((bx0, by, bx1, by + 16), radius=8, fill=(255, 255, 255, 36))
-        fw = max(int((bx1 - bx0) * min(r["actual"] / r["lo"], 1.0)) if r["lo"] else 0, 0)
-        if fw > 16:
-            d.rounded_rectangle((bx0, by, bx0 + fw, by + 16), radius=8, fill=col + (255,))
+        if r["lo"]:
+            scale = tw / r["lo"]
+            segs, cum = [(r["panel"], col)], 0.0
+            for sname, e in agg.items():
+                segs.append((e["amt"], colors[sname]))
+            bar = Image.new("RGBA", (tw, 16), (0, 0, 0, 0))
+            bd = ImageDraw.Draw(bar)
+            for amt, c in segs:
+                x1 = min(cum + amt, r["lo"])
+                if x1 > cum:
+                    bd.rectangle((int(cum * scale), 0, int(x1 * scale), 16), fill=c + (255,))
+                cum = x1
+            fw = int(min(cum, r["lo"]) * scale)
+            if fw > 16:
+                mask = Image.new("L", (tw, 16), 0)
+                ImageDraw.Draw(mask).rounded_rectangle((0, 0, fw, 15), radius=8, fill=255)
+                im.paste(bar.convert("RGB"), (bx0, by), mask)
         y += ROW
+    # مفتاح الألوان
+    if legend:
+        lg = _gfont(22, "semi")
+        for sname in legend:
+            d.rounded_rectangle((60, y + 8, 80, y + 28), radius=5, fill=colors[sname] + (255,))
+            stk = max((a[sname]["stacks"] for a in aggs if sname in a), default=1)
+            d.text((92, y + 18), sname + (f"  (x{stk} stacks)" if stk > 1 else ""), font=lg, fill=LILAC, anchor="lm")
+            y += 34
+        y += 14
     g = guide_link.grade_rows(rows, overall)
     d.rounded_rectangle((40, y + 5, W - 40, y + 175), radius=22, fill=(255, 214, 120, 40),
                         outline=(255, 214, 120, 140), width=3)
@@ -2935,6 +3004,10 @@ def _guide_buff_notes(rows):
             amt = guide_link.fmt(r["stat"], s["amt"])
             lab = en(guide_link.STAT_LABEL.get(r["stat"], r["stat"]))
             tail = " (يتراكم، حسبته مرة وحدة)" if s["stack"] else ""
+            if s.get("stacks", 1) > 1:
+                tail = f" (محسوب على {en(str(s['stacks']))} ستاك، كل ستاك {en(guide_link.fmt(r['stat'], s['amt'] / s['stacks']))})"
+            if s.get("alt"):
+                tail += f" ({en(guide_link.fmt(r['stat'], s['alt']))} لو كانت {en(s.get('alt_label') or 'DPS')})"
             out.append(f"• +{en(amt)} {lab} من {en(s['src'])}{tail}")
     return out
 
@@ -3077,6 +3150,8 @@ async def guide_rating_flow(q, ctx, parts):
     bl = _guide_buff_notes(rows) + manual_notes
     if bl:
         text += "\n\n🔼 البفات المحسوبة مع ستات البروفايل:\n" + "\n".join(bl)
+    if sets:
+        text += "\n\n🧩 الأطقم: " + "، ".join(f"{en(n)} ×{c}" for n, c in sets.items())
     if missing:
         text += "\n\n⚠️ ما قدرت أجيب بفات: " + "، ".join(en(m) for m in missing)
     text += (

@@ -129,6 +129,25 @@ def _match_stat(s, pat):
     return None
 
 
+_MAXSTACK = re.compile(
+    r"max(?:imum)?\.?\s*(?:of\s+)?(\d+)\s*stacks?|up to\s+(\d+)\s*stacks?|stack(?:s|ing)?\s+up to\s+(\d+)\s*times?|(\d+)\s*stacks?\s+max",
+    re.I,
+)
+_NEXT_STACK = re.compile(r"^(?:max|up to|can stack|this effect can stack|stacks? up to|\d+ stacks? max)", re.I)
+
+
+def _max_stacks(sents, i):
+    """أقصى ستاكات للبف: من نفس الجملة، أو من الجملة اللي بعدها إذا تبدأ بـ Max N stacks"""
+    ctx = sents[i]
+    if i + 1 < len(sents) and _NEXT_STACK.match(sents[i + 1]):
+        ctx += " " + sents[i + 1]
+    m = _MAXSTACK.search(ctx)
+    if m:
+        n = int(next(g for g in m.groups() if g))
+        return n if 1 < n <= 10 else 1
+    return 1
+
+
 def extract(text, src, kind):
     """
     يرجع بفات الشخصية نفسها من نص (الدايم والشرطي).
@@ -136,7 +155,8 @@ def extract(text, src, kind):
     فنحسب الكل. الـ2pc للطقم الوحيد اللي ما نحسبه لأنه ستات عادي موجود في البروفايل.
     """
     out = []
-    for s in sentences(text):
+    sents = sentences(text)
+    for i, s in enumerate(sents):
         if _TEAM_EXCL.search(s):
             continue
         for stat, pat in _STATS:
@@ -151,7 +171,7 @@ def extract(text, src, kind):
             if val < (2 if pct else 10):  # أرقام صغيرة = غالبا ستاك واحد أو شي ثانوي
                 continue
             out.append({"src": src, "kind": kind, "stat": stat, "val": val, "pct": pct,
-                        "stack": bool(_STACK.search(s)), "text": s[:140]})
+                        "stack": bool(_STACK.search(s)), "stacks": _max_stacks(sents, i), "text": s[:140]})
     return out
 
 
@@ -305,7 +325,8 @@ def resolve(fp, found):
     for b in plain:  # البفات المباشرة تدخل في المصدر
         st = b["stat"]
         if st in tot:
-            tot[st] += (b["val"] / 100 * base.get(st, 0)) if (b["pct"] and st in base) else (b["val"] if st != "ER" or b["pct"] else 0)
+            v = b["val"] * max(int(b.get("stacks") or 1), 1)
+            tot[st] += (v / 100 * base.get(st, 0)) if (b["pct"] and st in base) else (v if st != "ER" or b["pct"] else 0)
     out = list(plain)
     # التحويلات اللي مصدرها ستات مو ناتج تحويل نحسبها أول، وبعدين الباقي
     convs.sort(key=lambda c: c["from"] in {x["stat"] for x in convs})
@@ -341,8 +362,21 @@ def weapon_buffs(name, refine):
     return extract(txt, name, "weapon") + extract_conv(txt, name, "weapon")
 
 
+# أطقم جديدة ما وصلت genshin-db أو نصها ما ينقرا آليا. تتحط يدوي (4pc فقط).
+# القيم مبدئية حسب المعلن، عدّلها إذا تغيرت. تفترض إن الشروط كلها شغالة.
+MANUAL_SETS = {
+    "epochaladvent": [  # Undying Radiance +20% CR (كريو)، + Stellar Glimmer +20% = 40
+        {"stat": "CR", "val": 40.0, "pct": True, "stack": False,
+         "text": "Undying Radiance +20 CR, Stellar Glimmer +20 CR"},
+    ],
+}
+
+
 def artifact_buffs(set_name):
     """4pc فقط: الـ2pc موجود أصلا في بروفايل اللعبة"""
+    manual = MANUAL_SETS.get(norm_key(set_name))
+    if manual:
+        return [dict(m, src=f"{set_name} (4pc)", kind="artifact", conv=False) for m in manual]
     d = fetch("artifacts", set_name)
     if not d:
         return None
@@ -365,7 +399,13 @@ def kit_buffs(char_name_en, cons, talent_level=10):
     for k in ("passive1", "passive2", "passive3"):
         t = talents.get(k) or {}
         nm, d = t.get("name") or k, t.get("description") or ""
-        out += extract(d, nm, "passive") + extract_conv(d, nm, "passive")
+        items = extract(d, nm, "passive")
+        # بف يتوزع لو في أحد مختوم (Sealed): الـDPS ياخذ نصيب الكل = 4× (مثل The Radiant Reign of Night)
+        if ("sealed" in d.lower() and "split" in d.lower()) or norm_key(nm) == "theradiantreignofnight":
+            for it in items:
+                if it["stat"] == "CD" and it["pct"]:
+                    it["alt_val"], it["alt_label"] = it["val"] * 4, "if DPS"
+        out += items + extract_conv(d, nm, "passive")
     for k in ("combat2", "combat3"):  # السكل والبرست (فيها تحويلات مثل هوتاو)
         t = talents.get(k) or {}
         nm = t.get("name") or k
@@ -386,6 +426,9 @@ def collect_raw(char_name_en, cons, weapon_name, refine, set_counts, talent_leve
         jobs.append((f"السلاح {weapon_name}", weapon_buffs, (weapon_name, refine)))
     for sname, cnt in (set_counts or {}).items():
         if cnt >= 4:
+            if sname.startswith("Unknown set"):  # اسمه ما انعرف: ما نضيع وقت بالسحب
+                jobs.append((f"طقم {sname}", lambda: None, ()))
+                continue
             jobs.append((f"طقم {sname}", artifact_buffs, (sname,)))
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=6)
     try:
