@@ -11,6 +11,7 @@
 import concurrent.futures
 import difflib
 import json
+import os
 import re
 import time
 import urllib.error
@@ -33,12 +34,29 @@ def norm_key(s):
 # السحب (مع كاش)
 # ----------------------------------------------------------------------
 def _get(url, timeout=8):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    hdr = {"User-Agent": UA}
+    tok = os.getenv("GITHUB_TOKEN", "").strip()  # اختياري: يرفع ريت ليمت api.github.com من 60 إلى 5000 بالساعة
+    if tok and "api.github.com" in url:
+        hdr["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, headers=hdr)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
 JSD_FLAT = "https://data.jsdelivr.com/v1/package/gh/theBowja/genshin-db@main/flat"
+CDN = "https://cdn.jsdelivr.net/gh/theBowja/genshin-db@main/src/data/English/"
+
+
+def _get_gdb(kind, k, timeout=8):
+    """ملف genshin-db: raw.githubusercontent أول، وإذا فشل (ريت ليمت/شبكة) نجرب jsDelivr. 404 يطلع كما هو."""
+    try:
+        return _get(f"{GDB}{kind}/{k}.json", timeout)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise
+    except Exception:
+        pass
+    return _get(f"{CDN}{kind}/{k}.json", timeout)
 
 
 def _keys(kind):
@@ -56,6 +74,16 @@ def _keys(kind):
                     if f["name"].startswith(pre) and f["name"].endswith(".json")]
         except Exception:
             keys = None
+    if not keys:
+        # api.github.com عليه ريت ليمت وjsDelivr ممكن يتعطل: نجرب شجرة الريبو (طلب واحد)، وبعدين أسماء اللقطة المحفوظة
+        try:
+            pre = f"src/data/English/{kind}/"
+            tree = _get("https://api.github.com/repos/theBowja/genshin-db/git/trees/main?recursive=1", timeout=40).get("tree", [])
+            keys = [x["path"][len(pre):-5] for x in tree if x["path"].startswith(pre) and x["path"].endswith(".json")]
+        except Exception:
+            keys = None
+    if not keys and kind == "artifacts" and SNAP["sets"]:
+        keys = [norm_key(v.get("n")) for v in SNAP["sets"].values() if v.get("n")]  # اسم الملف = الاسم بدون رموز
     if keys:
         _dirs[kind] = (time.time(), keys)
         return keys
@@ -71,15 +99,96 @@ _ids = {}  # kind -> (time, {id(str): name})
 TTL_IDS = 24 * 3600
 
 
+# لقطة كاملة (تتحدث تلقائي وتتخزن في قاعدة البوت): sets = {رقم_الطقم: {n, p2, p4}}، weapons = {رقم: اسم}
+SNAP = {"ts": 0.0, "sets": {}, "weapons": {}, "by_name": {}}
+
+
 def id_name(kind, i):
-    """من الكاش فقط (بدون شبكة). يرجع None إذا ما انحمل الفهرس"""
+    """من اللقطة أو الكاش فقط (بدون شبكة). يرجع None إذا ما انعرف"""
+    if i is None:
+        return None
+    if kind == "artifacts" and SNAP["sets"].get(str(i)):
+        return SNAP["sets"][str(i)].get("n")
+    if kind == "weapons" and SNAP["weapons"].get(str(i)):
+        return SNAP["weapons"][str(i)]
     t = _ids.get(kind)
-    return t[1].get(str(i)) if t and i is not None else None
+    return t[1].get(str(i)) if t else None
 
 
 def ids_loaded(kind):
+    if (SNAP["sets"] if kind == "artifacts" else SNAP["weapons"]):
+        return True
     t = _ids.get(kind)
     return bool(t and time.time() - t[0] < TTL_IDS)
+
+
+def _pc(d, n):
+    for k, v in (d or {}).items():
+        if re.fullmatch(rf"(?:effect)?{n}pc", str(k), re.I) and isinstance(v, str):
+            return v
+    return ""
+
+
+def build_snapshot():
+    """يسحب كل الأطقم (بالتوازي) + فهرس الأسلحة من genshin-db. متزامن: نادِه بـ to_thread. يرجع dict أو None"""
+    keys = _keys("artifacts")
+    sets = {}
+
+    def one(k):
+        try:
+            d = _get_gdb("artifacts", k, 12)
+        except Exception:
+            return None
+        if not isinstance(d, dict) or d.get("id") is None or not d.get("name"):
+            return None
+        return str(d["id"]), {"n": d["name"], "p2": _pc(d, 2), "p4": _pc(d, 4)}
+
+    if keys:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for r in ex.map(one, keys):
+                if r:
+                    sets[r[0]] = r[1]
+    if not sets:
+        return None
+    _ids.pop("weapons", None)
+    weapons = load_ids("weapons") or {}
+    return {"ts": time.time(), "sets": sets, "weapons": weapons}
+
+
+def load_snapshot(d):
+    if not isinstance(d, dict) or not d.get("sets"):
+        return False
+    SNAP["ts"] = float(d.get("ts") or 0)
+    SNAP["sets"] = d["sets"]
+    SNAP["weapons"] = d.get("weapons") or SNAP["weapons"]
+    SNAP["by_name"] = {norm_key(v.get("n")): sid for sid, v in SNAP["sets"].items() if v.get("n")}
+    return True
+
+
+def snapshot_info():
+    return {"ts": SNAP["ts"], "sets": len(SNAP["sets"]), "weapons": len(SNAP["weapons"])}
+
+
+# ----------------------------------------------------------------------
+# إضافات الأدمن اليدوية (تتخزن في قاعدة البوت وتتحمل عند التشغيل)
+# ----------------------------------------------------------------------
+MANUAL_SET_DB = {}  # norm_key(الاسم) -> {"name","id","p4","p2"}
+MANUAL_WEAPONS = {}  # norm_key(الاسم) -> {"name","id","text"}
+STACK_OVERRIDES = {}  # f"{norm_key(src)}|{stat}" -> عدد الستاكات
+
+
+def manual_set_name(sid):
+    for v in MANUAL_SET_DB.values():
+        if sid and str(v.get("id") or "") == str(sid):
+            return v.get("name")
+    return None
+
+
+def manual_weapon_name(wid):
+    for v in MANUAL_WEAPONS.values():
+        if wid and str(v.get("id") or "") == str(wid):
+            return v.get("name")
+    return None
 
 
 def load_ids(kind):
@@ -91,7 +200,7 @@ def load_ids(kind):
 
     def one(k):
         try:
-            d = _get(f"{GDB}{kind}/{k}.json", timeout=10)
+            d = _get_gdb(kind, k, 10)
             return d.get("id"), d.get("name")
         except Exception:
             return None, None
@@ -120,7 +229,7 @@ def fetch(kind, name):
     while cands:
         k = cands.pop(0)
         try:
-            data = _get(f"{GDB}{kind}/{k}.json", timeout=8)
+            data = _get_gdb(kind, k, 8)
             break
         except urllib.error.HTTPError as e:
             # اسم الملف مختلف شوي (404): نجرب أقرب اسم. أي خطأ ثاني (403 ريت ليمت...) نوقف
@@ -193,6 +302,7 @@ def _match_stat(s, pat):
         rf"{_UP}[^.%]{{0,60}}?(?:{pat})[^.%]{{0,20}}?\bby\s+{_NUM}",  # Increases ATK by 20%
         rf"(?:gains?|obtains?|receives?)\s+(?:an?\s+)?{_NUM}\s*(?:bonus\s+)?(?:{pat})",  # gains 12% ATK
         rf"(?:{pat})\s*\+\s*{_NUM}",  # ATK +20%
+        rf"(?:\band|,)\s+(?:an?\s+)?{_NUM}\s*(?:{pat})\s+(?:increase|bonus)",  # gains a 11% ATK increase and a 7% CRIT Rate increase
     )
     for f in forms:
         for m in re.finditer(f, s, re.I):
@@ -208,17 +318,25 @@ def _match_stat(s, pat):
     return None
 
 
+_UNITS = r"(?:stacks?|times?|characters?|party\s+members?|members?|elements?|types?|enemies|opponents)"
 _MAXSTACK = re.compile(
-    r"max(?:imum)?\.?\s*(?:of\s+)?(\d+)\s*stacks?|up to\s+(\d+)\s*stacks?|stack(?:s|ing)?\s+up to\s+(\d+)\s*times?|(\d+)\s*stacks?\s+max",
+    rf"(?:max(?:imum)?\.?|up\s+to|count(?:s|ed)?\s+up\s+to|can\s+(?:be\s+)?stack(?:ed)?(?:\s+up\s+to)?|stack(?:s|ing)?(?:\s+up\s+to)?)\s*(?:of\s+)?(\d+)\s*{_UNITS}\b"
+    r"|(\d+)\s*stacks?\s*max|max(?:imum)?\s*stacks?\s*[:：]?\s*(\d+)",
     re.I,
 )
-_NEXT_STACK = re.compile(r"^(?:max|up to|can stack|this effect can stack|stacks? up to|\d+ stacks? max)", re.I)
+_NEXT_STACK = re.compile(
+    r"^(?:max|up to|can (?:be )?stack|this effect (?:can|will) (?:stack|count)|stacks? up to|\d+ stacks? max|"
+    r"each of the aforementioned|the aforementioned|counts? up to)",
+    re.I,
+)
+_POOL = re.compile(r"aforementioned\s+buffs?\s+(?:will\s+)?count\s+up\s+to\s+(\d+)", re.I)
+_STACK_STRICT = re.compile(r"stack|for (?:each|every)|per (?:stack|party|character|element|point)", re.I)
 
 
 def _max_stacks(sents, i):
-    """أقصى ستاكات للبف: من نفس الجملة، أو من الجملة اللي بعدها إذا تبدأ بـ Max N stacks"""
+    """أقصى ستاكات للبف: من نفس الجملة، أو من الجملة اللي بعدها إذا تبدأ بـ Max N / count up to N"""
     ctx = sents[i]
-    if i + 1 < len(sents) and _NEXT_STACK.match(sents[i + 1]):
+    if i + 1 < len(sents) and (_NEXT_STACK.match(sents[i + 1]) or re.match(r"this\s+(?:further\s+)?(?:increase|effect|bonus|buff)", sents[i + 1], re.I)):
         ctx += " " + sents[i + 1]
     m = _MAXSTACK.search(ctx)
     if m:
@@ -250,10 +368,31 @@ def extract(text, src, kind):
                 continue
             if stat == "EM" and pct:
                 continue
-            if val < (2 if pct else 10):  # أرقام صغيرة = غالبا ستاك واحد أو شي ثانوي
+            stacks = _max_stacks(sents, i)
+            if val < (0.5 if stacks > 1 else (2 if pct else 10)):  # أرقام صغيرة = شي ثانوي (إلا لو لها ستاكات)
                 continue
-            out.append({"src": src, "kind": kind, "stat": stat, "val": val, "pct": pct,
-                        "stack": bool(_STACK.search(s)), "stacks": _max_stacks(sents, i), "text": s[:140]})
+            item = {"src": src, "kind": kind, "stat": stat, "val": val, "pct": pct,
+                    "stack": bool(_STACK.search(s)), "stacks": stacks, "text": s[:140], "_i": i}
+            ov = STACK_OVERRIDES.get(f"{norm_key(src)}|{stat}")
+            if ov:
+                item["stacks"], item["stack"] = int(ov), True
+            elif stacks == 1 and _STACK_STRICT.search(s):
+                item["uncertain"] = True  # يتراكم لكن ما قدرنا نقرا الحد الأقصى: حسبناه مرة وحدة (ونبلغ الأدمن)
+            out.append(item)
+    # مجمّع أعضاء الفريق: "Each of the aforementioned buffs will count up to 3 characters" (Gilded Dreams)
+    # الأتاك والماستري يتقاسمون نفس الـ3 أعضاء، فنعلّمهم بمجمّع واحد ويوزعهم التقييم على الأنسب
+    for j, s in enumerate(sents):
+        m = _POOL.search(s)
+        if not m:
+            continue
+        n = int(m.group(1))
+        grp = [it for it in out if j - 3 <= it["_i"] < j and re.search(r"for (?:each|every)|per ", sents[it["_i"]], re.I)]
+        if len({it["stat"] for it in grp}) >= 2:
+            for it in grp:
+                it.update(pool=f"{norm_key(src)}#{j}", pool_n=n, stacks=n, stack=True)
+                it.pop("uncertain", None)
+    for it in out:
+        it.pop("_i", None)
     return out
 
 
@@ -405,7 +544,7 @@ def resolve(fp, found):
     plain = [b for b in found if not b.get("conv")]
     convs = [b for b in found if b.get("conv")]
     for b in plain:  # البفات المباشرة تدخل في المصدر
-        if b.get("info_only"):
+        if b.get("info_only") or b.get("pool"):
             continue
         st = b["stat"]
         if st in tot:
@@ -439,6 +578,9 @@ def resolve(fp, found):
 # ----------------------------------------------------------------------
 def weapon_buffs(name, refine):
     d = fetch("weapons", name)
+    man = MANUAL_WEAPONS.get(norm_key(name))
+    if (not d or not (d.get("r1") or d.get("effect"))) and man and man.get("text"):
+        return extract(man["text"], name, "weapon") + extract_conv(man["text"], name, "weapon")
     if not d:
         return None
     n = max(1, min(int(refine or 1), 5))
@@ -464,17 +606,21 @@ MANUAL_SETS = {
 
 def artifact_buffs(set_name):
     """4pc فقط: الـ2pc موجود أصلا في بروفايل اللعبة"""
-    manual = MANUAL_SETS.get(norm_key(set_name))
-    if manual:
-        return [dict(m, src=f"{set_name} (4pc)", kind="artifact", conv=False) for m in manual]
-    d = fetch("artifacts", set_name)
-    if not d:
-        return None
-    txt = ""
-    for k, v in d.items():
-        if re.fullmatch(r"(?:effect)?4pc", k, re.I) and isinstance(v, str):
-            txt = v
+    key = norm_key(set_name)
     nm = f"{set_name} (4pc)"
+    man_db = MANUAL_SET_DB.get(key)
+    if man_db and man_db.get("p4"):
+        return extract(man_db["p4"], nm, "artifact") + extract_conv(man_db["p4"], nm, "artifact")
+    manual = MANUAL_SETS.get(key)
+    if manual:
+        return [dict(m, src=nm, kind="artifact", conv=False) for m in manual]
+    sid = SNAP["by_name"].get(key)
+    txt = (SNAP["sets"].get(sid) or {}).get("p4") if sid else ""
+    if not txt:
+        d = fetch("artifacts", set_name)
+        if not d:
+            return None
+        txt = _pc(d, 4)
     return extract(txt, nm, "artifact") + extract_conv(txt, nm, "artifact")
 
 

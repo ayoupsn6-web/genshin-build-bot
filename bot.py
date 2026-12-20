@@ -8,13 +8,14 @@ import re
 import threading
 import time
 import traceback
+import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 
 import buffs
 import guide_link
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -633,8 +634,8 @@ def weapon_name(item):
     n = ((_store["weapons"] or {}).get(wid) or {}).get("name")
     if n:
         return n
-    # سلاح جديد ما وصل اسمه: نجيبه من فهرس genshin-db بالرقم (يتحمل قبل التقييم)
-    return buffs.id_name("weapons", wid) or f"Weapon {wid}"
+    # سلاح جديد ما وصل اسمه: اللي أضفته يدوي، وإلا لقطة genshin-db بالرقم
+    return buffs.manual_weapon_name(wid) or buffs.id_name("weapons", wid) or f"Weapon {wid}"
 
 
 def pfp_url(player):
@@ -2054,6 +2055,9 @@ async def admin_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if step in CHAR_STEPS:
         await char_flow(upd, ctx, st, text)
         raise ApplicationHandlerStop
+    if step in DATA_STEPS:
+        await data_flow(upd, ctx, st, text)
+        raise ApplicationHandlerStop
     if step == "word":
         word = norm(text)
         if not word:
@@ -2167,6 +2171,9 @@ async def cmd_replies(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # أوامر البوت
 # ----------------------------------------------------------------------
 async def cmd_start(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if _is_admin(upd) and upd.effective_chat.type == "private":
+        await send_panel(ctx.bot, upd.message.chat_id, upd.effective_user.id)  # المالك: قائمة أزرار مباشرة
+        return
     await upd.message.reply_text(
         "هلا! 👋\n\n"
         "1) أرسل الـ UID حقك (أرقام فقط) وأربطه. تقدر تربط أكثر من حساب.\n"
@@ -2916,16 +2923,22 @@ def _art_set_id(a):
 
 
 def _art_set_name(a):
+    """يرجع (الاسم أو None, مفتاح الطقم = رقمه). الأولوية: اللي أضفته يدوي > Enka > ثابت > لقطة المصدر بالرقم"""
     f = a.get("flat") or {}
     h = f.get("setNameTextMapHash")
-    n = (_store["loc"] or {}).get(str(h)) if h is not None else None
+    sid = _art_set_id(a)
+    n = buffs.manual_set_name(sid) if sid else None
     if not n and h is not None:
-        n = EXTRA_SET_NAMES.get(str(h)) or buffs.id_name("artifacts", _art_set_id(a))
-    return n, h
+        n = (_store["loc"] or {}).get(str(h))
+    if not n and h is not None:
+        n = EXTRA_SET_NAMES.get(str(h))
+    if not n and sid:
+        n = EXTRA_SET_NAMES.get(sid) or buffs.id_name("artifacts", sid)
+    return n, (sid or h)
 
 
 def sets_need_ids(arts):
-    return any(not n and h is not None for n, h in map(_art_set_name, arts))
+    return any(not n and k is not None for n, k in map(_art_set_name, arts))
 
 
 def equipped_sets(arts):
@@ -2933,7 +2946,7 @@ def equipped_sets(arts):
     for a in arts:
         n, h = _art_set_name(a)
         if not n and h is not None:
-            # اسم الطقم ما وصل لا من loc.json ولا من فهرس genshin-db: نعده باسم مؤقت عشان ما يضيع
+            # اسم الطقم ما انعرف لا من Enka ولا من لقطة المصدر ولا يدوي: نعده باسم مؤقت (برقمه) عشان ما يضيع
             n = f"Unknown set {h}"
         if n:
             out[n] = out.get(n, 0) + 1
@@ -3090,7 +3103,7 @@ def _guide_gear_notes(checks):
             if lvl == "ok":
                 out.append((ic, f"طقم القطع ({names}) ضمن الموصى به."))
             else:
-                out.append((ic, f"طقم ({names}) مو ضمن الأطقم الموصى بها."))
+                out.append((ic, f"طقم ({names}) معروف عندي وبفاته انحسبت، بس مو ضمن الأطقم المذكورة لهالشخصية في دليل ساندوني."))
         elif kind == "main":
             L = guide_link.CAT_LABEL
             want = " / ".join(en(L.get(w, w)) for w in info["want"])
@@ -3116,8 +3129,12 @@ def _guide_buff_notes(rows):
                 )
                 continue
             tail = " (يتراكم، حسبته مرة وحدة)" if s["stack"] else ""
+            if s.get("uncertain"):
+                tail = " ⚠️ يتراكم وما عرفت حده الأقصى، حسبته مرة وحدة"
             if s.get("stacks", 1) > 1:
                 tail = f" (محسوب على {en(str(s['stacks']))} ستاك، كل ستاك {en(guide_link.fmt(r['stat'], s['amt'] / s['stacks']))})"
+                if s.get("pool"):
+                    tail += " — أعضاء الفريق يتقاسمونه، وزعتهم على الأنسب لك"
             if s.get("alt"):
                 tail += f" ({en(guide_link.fmt(r['stat'], s['alt']))} لو كانت {en(s.get('alt_label') or 'DPS')})"
             out.append(f"• +{en(amt)} {lab} من {en(s['src'])}{tail}")
@@ -3199,12 +3216,10 @@ async def guide_rating_flow(q, ctx, parts):
     weapon, arts = split_equipment(avatar)
     # أسماء أطقم/أسلحة جديدة ما هي في loc.json: نحمّل فهرس الأرقام من genshin-db (مرة كل 24 ساعة)
     try:
-        if sets_need_ids(arts):
-            await _stage("set_ids", asyncio.to_thread(buffs.load_ids, "artifacts"), 40)
-        if weapon and weapon_name(weapon).startswith("Weapon "):
-            await _stage("weapon_ids", asyncio.to_thread(buffs.load_ids, "weapons"), 40)
+        if sets_need_ids(arts) or (weapon and weapon_name(weapon).startswith("Weapon ")):
+            await _stage("snapshot", snapshot_refresh(), 90)  # لقطة المصدر كاملة (مرة كل 15 دقيقة كحد أقصى)
     except Exception:
-        log.exception("id index load failed; continuing")
+        log.exception("snapshot refresh failed; continuing")
     sets = equipped_sets(arts)
 
     # ---- البفات: مهارات الشخصية + السلاح (حسب الرفاين) + الطقم 4 قطع ----
@@ -3228,12 +3243,49 @@ async def guide_rating_flow(q, ctx, parts):
         log.exception("buffs collect failed")
         found, missing = [], ["كل البفات"]
 
-    if any(m.startswith("مهارات الشخصية") for m in missing):
+    # ---- سجل الناقص (يظهر للأدمن بأزرار الإضافة اليدوية) ----
+    new_missing = []
+    for n_, c_ in sets.items():
+        if n_.startswith("Unknown set "):
+            if missing_note("set", n_.replace("Unknown set ", ""), n_):
+                new_missing.append(("set", n_.replace("Unknown set ", "رقم ")))
+        elif c_ >= 4 and f"طقم {n_}" in missing:
+            if missing_note("set", buffs.norm_key(n_), n_):
+                new_missing.append(("set", n_))
+    if weapon and unk_weapon:
+        wid_ = str(weapon.get("itemId"))
+        if missing_note("weapon", wid_, f"Weapon {wid_}"):
+            new_missing.append(("weapon", f"رقم {wid_}"))
+    elif wname and f"السلاح {wname}" in missing:
+        if missing_note("weapon", buffs.norm_key(wname), wname):
+            new_missing.append(("weapon", wname))
+    char_missing = any(m_.startswith("مهارات الشخصية") for m_ in missing)
+    if char_missing:
+        cn_ = char_name_en(aid) or name
+        if missing_note("char", buffs.norm_key(cn_), cn_):
+            new_missing.append(("char", cn_))
+    for b_ in found:
+        if b_.get("uncertain"):
+            if missing_note("stack", f"{buffs.norm_key(b_['src'])}|{b_['stat']}", f"{b_['src']} ({b_['stat']})"):
+                new_missing.append(("stack", f"{b_['src']} ({b_['stat']})"))
+    if new_missing:
+        await _persist("missing_log", _missing)
+        asyncio.create_task(notify_admins_missing(new_missing))
+    uid_req = q.from_user.id
+    fix_markup = None
+    if uid_req in ADMIN_IDS and (char_missing or any(
+            (n_.startswith("Unknown set ") or (c_ >= 4 and f"طقم {n_}" in missing)) for n_, c_ in sets.items()
+    ) or unk_weapon or any(b_.get("uncertain") for b_ in found)):
+        fix_markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("➕ أضف الناقص يدوي", callback_data=f"dt:miss:0:{uid_req}")]])
+
+    if char_missing:
         await ctx.bot.send_message(
             chat_id,
             f"⏳ {name} شخصية جديدة، وبياناتها (الباسفات والكونستليشن والمهارات) لسه ما تحدثت في المصدر، "
             "فما أقدر أحسب بلدها بشكل صحيح الحين.\n"
-            "استنى لين يتحدث المصدر وجرب مرة ثانية. (إذا كان المصدر ما رد بس، جرب بعد شوي.)",
+            "استنى لين يتحدث المصدر، أو (للأدمن) أضفها يدوي بالزر تحت.",
+            reply_markup=fix_markup,
         )
         return
 
@@ -3288,7 +3340,7 @@ async def guide_rating_flow(q, ctx, parts):
     pending = []
     if unk_weapon:
         pending.append("السلاح (جديد ولسه ما تحدث اسمه في المصدر)")
-    pending += [f"طقم {n.replace('Unknown set ', '')} (جديد ولسه ما تحدث)" for n in sets if n.startswith("Unknown set")]
+    pending += [f"طقم رقم {n.replace('Unknown set ', '')} (اسمه وبفاته مو في المصدر للحين)" for n in sets if n.startswith("Unknown set")]
     if pending:
         text += "\n\n⏳ لسه ما تحدثت في المصدر، فما انحسبت بفاتها وما انفحصت: " + "، ".join(en(m) for m in pending)
     if missing:
@@ -3297,7 +3349,7 @@ async def guide_rating_flow(q, ctx, parts):
         "\n\nالبفات تفترض إن كل الشروط شغالة (الدايمة والشرطية)، لأن البروفايل ما يحسبها لين تستخدم الشخصية. "
         "الدرجة تعتمد على قرب ستاتك من المطلوب، والأسلحة والقطع ملاحظات فقط."
     )
-    await ctx.bot.send_message(chat_id, text)
+    await ctx.bot.send_message(chat_id, text, reply_markup=fix_markup)
 
 
 async def cmd_syncguide(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3315,7 +3367,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3408,6 +3460,15 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             q.message.chat_id,
             "أرسل الـ UID الجديد (أرقام فقط) وراح يندمج مع حساباتك ✅",
         )
+        return
+
+    # ---- أزرار البيانات اليدوية (للأدمن) ----
+    if kind == "dt":
+        if q.from_user.id not in ADMIN_IDS:
+            await q.answer("للأدمن فقط.", show_alert=True)
+            return
+        await q.answer()
+        await data_button(q, ctx, parts)
         return
 
     # ---- لوحة الأدمن ----
@@ -3527,7 +3588,8 @@ HELP_USER = (
 HELP_ADMIN = (
     "\n\n━━━━━━━━━━\n"
     "🛠 أوامر الأدمن\n\n"
-    "🧩 لوحة الشخصيات: اكتب  لوحة  أو /panel\n"
+    "🧩 اللوحة: /start (أول ما تفتح البوت تطلع لك أزرار) أو اكتب  لوحة\n"
+    "📦 البيانات والبفات: فيها الأشياء الناقصة وتضيفها يدوي بالأزرار بدون أوامر.\n"
     "فيها إضافة شخصية جديدة (رقم + اسم + عنصر + صورة تشيبي) وتعديل أي شخصية "
     "(اسم / تشيبي / عنصر / إطار مخصص / معاينة). نفس التعديل يطلع لك بزر ⚙️ تحت أي بيلد.\n\n"
     "💬 الردود التلقائية:\n"
@@ -3901,6 +3963,7 @@ def panel_markup(owner):
                 InlineKeyboardButton("📋 الشخصيات المعدلة", callback_data=f"pn:list:{owner}"),
                 InlineKeyboardButton("🔎 تعديل برقم", callback_data=f"pn:byid:{owner}"),
             ],
+            [InlineKeyboardButton(f"📦 البيانات والبفات  (⚠️ {len(_missing)})", callback_data=f"dt:home:0:{owner}")],
             [InlineKeyboardButton("👥 الجروبات", callback_data="gp:list")],
         ]
     )
@@ -3969,7 +4032,9 @@ async def send_panel(bot, chat_id, owner):
         "🛠 لوحة الشخصيات\n\n"
         "• إضافة شخصية جديدة (مثل اللي تنزل مع التحديثات): أرسل الرقم والاسم والصورة، "
         "وباقي البيانات (السلاح والآرتيفاكتس والستات) تنسحب تلقائيا من Enka.\n"
-        "• لتعديل شخصية: اضغط ⚙️ تعديل تحت صورة البيلد، أو من هنا.",
+        "• لتعديل شخصية: اضغط ⚙️ تعديل تحت صورة البيلد، أو من هنا.\n"
+        "• 📦 البيانات والبفات: الأشياء الناقصة (أطقم/أسلحة/شخصيات جديدة) وإضافتها يدوي بالأزرار.\n"
+        "• للبروفايل الشخصي اكتب: حسابي",
         reply_markup=panel_markup(owner),
     )
 
@@ -4383,9 +4448,388 @@ async def post_init(app):
     _BOT[0] = app.bot
     app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
     _load_kits()
+    _load_data()
+    app.bot_data["gamedata_task"] = asyncio.create_task(gamedata_loop())
+    try:
+        user_cmds = [BotCommand("start", "القائمة الرئيسية"), BotCommand("myaccount", "حسابي وبيلداتي"),
+                     BotCommand("help", "المساعدة")]
+        await app.bot.set_my_commands(user_cmds)
+        for admin in ADMIN_IDS:
+            try:
+                await app.bot.set_my_commands(
+                    user_cmds + [BotCommand("panel", "🛠 لوحة الأدمن"), BotCommand("syncguide", "مزامنة ساندوني")],
+                    scope=BotCommandScopeChat(admin),
+                )
+            except Exception:
+                pass  # الأدمن ما بدأ المحادثة مع البوت بعد
+    except Exception:
+        log.exception("set_my_commands failed")
     if guide_link.enabled():
         _guide_restore()
         app.bot_data["guide_task"] = asyncio.create_task(guide_ensure(force=True))
+
+
+# ----------------------------------------------------------------------
+# بيانات المصدر (لقطة محلية) + الإضافات اليدوية + سجل "الناقص" + أزرار الأدمن
+# ----------------------------------------------------------------------
+_missing = {}  # "kind|key" -> {kind, key, name, n, ts}
+_SNAP_COOLDOWN = [0.0]
+DATA_STEPS = {"d_set_name", "d_set_p4", "d_wp_name", "d_wp_text", "d_kit_name", "d_kit_slot", "d_kit_text", "d_stk_n"}
+_MISS_AR = {"set": "طقم", "weapon": "سلاح", "char": "شخصية", "stack": "ستاكات"}
+_SLOT_AR = {"p1": "باسف 1", "p2": "باسف 2", "p3": "باسف 3", "s": "السكل", "b": "البرست",
+            "c1": "C1", "c2": "C2", "c3": "C3", "c4": "C4", "c5": "C5", "c6": "C6"}
+
+
+def _mh(k):
+    return format(zlib.crc32(str(k).encode("utf-8")) & 0xFFFFFFFF, "x")
+
+
+def _load_data():
+    """يحمّل الإضافات اليدوية + سجل الناقص + لقطة المصدر من القاعدة (عند التشغيل)"""
+    for k, target in (("manual_sets", buffs.MANUAL_SET_DB), ("manual_weapons", buffs.MANUAL_WEAPONS),
+                      ("stack_overrides", buffs.STACK_OVERRIDES), ("missing_log", _missing)):
+        try:
+            target.clear()
+            target.update(json.loads(_settings.get(k) or "{}"))
+        except Exception:
+            log.exception("load %s failed", k)
+    try:
+        txt = _settings.get("gamedata_snapshot")
+        if txt and buffs.load_snapshot(json.loads(txt)):
+            log.info("gamedata snapshot restored: %s", buffs.snapshot_info())
+    except Exception:
+        log.exception("snapshot restore failed")
+
+
+async def _persist(name, obj):
+    await asyncio.to_thread(set_setting, name, json.dumps(obj, ensure_ascii=False))
+
+
+def missing_note(kind, key, name):
+    """يسجل شي ناقص/مجهول. يرجع True إذا أول مرة نشوفه"""
+    k = f"{kind}|{key}"
+    new = k not in _missing
+    e = _missing.setdefault(k, {"kind": kind, "key": str(key), "name": name, "n": 0, "ts": time.time()})
+    e["n"] = int(e.get("n") or 0) + 1
+    if name:
+        e["name"] = name
+    return new
+
+
+def missing_clear(kind, *keys):
+    hit = False
+    for key in keys:
+        if key and _missing.pop(f"{kind}|{key}", None) is not None:
+            hit = True
+    return hit
+
+
+def _missing_autoclear():
+    """بعد تحديث المصدر: نمسح اللي صار موجود فيه"""
+    for k, e in list(_missing.items()):
+        if e["kind"] == "set" and (buffs.SNAP["sets"].get(e["key"]) or {}).get("p4"):
+            _missing.pop(k, None)
+        elif e["kind"] == "weapon" and buffs.SNAP["weapons"].get(e["key"]):
+            _missing.pop(k, None)
+
+
+async def snapshot_refresh(force=False):
+    """يسحب كل الأطقم/الأسلحة من genshin-db ويخزنها. بدون force: مرة كل 15 دقيقة كحد أقصى"""
+    if not force and time.time() - _SNAP_COOLDOWN[0] < 900:
+        return False
+    _SNAP_COOLDOWN[0] = time.time()
+    d = await asyncio.to_thread(buffs.build_snapshot)
+    if d and buffs.load_snapshot(d):
+        await _persist("gamedata_snapshot", d)
+        _missing_autoclear()
+        await _persist("missing_log", _missing)
+        log.info("gamedata snapshot refreshed: %s", buffs.snapshot_info())
+        return True
+    return False
+
+
+async def gamedata_loop():
+    await asyncio.sleep(20)
+    while True:
+        try:
+            if time.time() - buffs.snapshot_info()["ts"] > 20 * 3600:
+                await snapshot_refresh(force=True)
+        except Exception:
+            log.exception("gamedata loop")
+        await asyncio.sleep(3600)
+
+
+async def notify_admins_missing(entries):
+    bot = _BOT[0]
+    if not bot or not entries:
+        return
+    lines = [f"• {_MISS_AR.get(k, k)}: {n}" for k, n in entries[:12]]
+    text = "⚠️ لقيت أشياء ناقصة/مجهولة أثناء تقييم بلد:\n\n" + "\n".join(lines) + "\n\nاضغط الزر وأضفها يدوي (خطوة وحدة، بدون أوامر)."
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text, reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("➕ أضفها الحين", callback_data=f"dt:miss:0:{admin}")]]))
+        except Exception:
+            pass
+
+
+async def _preview_text(text, label="x"):
+    """يرجع ملخص البفات اللي فهمها البوت من النص (عشان الأدمن يتأكد)"""
+    found = await asyncio.to_thread(buffs.extract, text, label, "manual")
+    conv = await asyncio.to_thread(buffs.extract_conv, text, label, "manual")
+    got = []
+    for b in found:
+        s = f"{b['stat']} +{b['val']:g}{'%' if b['pct'] else ''}"
+        if b.get("pool"):
+            s += f" (مجمّع {b['pool_n']} أعضاء)"
+        elif b["stacks"] > 1:
+            s += f" × {b['stacks']} ستاك"
+        elif b.get("uncertain"):
+            s += " (يتراكم؟ ما عرفت الحد)"
+        got.append(s)
+    got += [f"{b['from']}→{b['stat']} ×{b['ratio']:g}" for b in conv]
+    return "، ".join(got)
+
+
+def data_markup(owner):
+    def b(label, act, arg="0"):
+        return InlineKeyboardButton(label, callback_data=f"dt:{act}:{arg}:{owner}")
+
+    return InlineKeyboardMarkup([
+        [b(f"⚠️ الناقص والمجهول ({len(_missing)})", "miss")],
+        [b("➕ طقم", "new", "set"), b("➕ سلاح", "new", "wp")],
+        [b("➕ بفات شخصية (باسف / سكل / كونست)", "new", "kit")],
+        [b("📋 اللي أضفته يدوي", "man")],
+        [b("🔄 تحديث بيانات المصدر", "upd"), b("🔗 مزامنة ساندوني", "sync")],
+        [b("ℹ️ حالة البيانات", "info")],
+        [InlineKeyboardButton("🔙 اللوحة", callback_data=f"pn:home:{owner}")],
+    ])
+
+
+DATA_HOME_TEXT = (
+    "📦 البيانات والبفات\n\n"
+    "• ⚠️ الناقص: كل شي البوت ما عرفه أثناء التقييم (طقم/سلاح/شخصية جديدة، أو بف يتراكم ما قدر يقرا حده). "
+    "اضغط على العنصر وأرسل له النص وخلاص.\n"
+    "• ➕: إضافة يدوية. تنسخ النص الإنجليزي من اللعبة (أو من الويكي) وتلصقه، والبوت يفهم الأرقام ويعرض لك اللي فهمه.\n"
+    "• المصدر يتحدث تلقائي كل يوم، وأول ما يضيف الشي يتشال من الناقص لحاله.\n"
+    "• للإلغاء اكتب: الغاء"
+)
+
+
+async def _dt_show(q, ctx, text, markup):
+    try:
+        await q.message.edit_text(text, reply_markup=markup)
+    except Exception:
+        await ctx.bot.send_message(q.message.chat_id, text, reply_markup=markup)
+
+
+def _find_missing(h):
+    return next((e for k, e in _missing.items() if _mh(k) == h), None)
+
+
+def _manual_items():
+    out = []
+    for k, v in buffs.MANUAL_SET_DB.items():
+        out.append(("set", k, f"طقم {v.get('name') or k}"))
+    for k, v in buffs.MANUAL_WEAPONS.items():
+        out.append(("wp", k, f"سلاح {v.get('name') or k}"))
+    for k, v in buffs.MANUAL_KITS.items():
+        if v:
+            out.append(("kit", k, f"شخصية {k} ({', '.join(sorted(v))})"))
+    for k, n in buffs.STACK_OVERRIDES.items():
+        out.append(("stk", k, f"ستاكات {k.replace('|', ' ')} = {n}"))
+    return out
+
+
+def _slot_markup(owner):
+    keys = list(_SLOT_AR)
+    rows = [[InlineKeyboardButton(_SLOT_AR[k], callback_data=f"dt:ks:{k}:{owner}") for k in keys[i:i + 3]]
+            for i in range(0, len(keys), 3)]
+    return InlineKeyboardMarkup(rows)
+
+
+async def data_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
+    """dt:{act}:{arg}:{owner}"""
+    act, arg, owner = parts[1], parts[2], q.from_user.id
+    chat_id = q.message.chat_id
+
+    def flow(**kw):
+        ctx.user_data["flow"] = kw
+
+    if act == "home":
+        await _dt_show(q, ctx, DATA_HOME_TEXT, data_markup(owner))
+    elif act == "miss":
+        if not _missing:
+            await _dt_show(q, ctx, "✅ ما في شي ناقص مسجل حاليا.", data_markup(owner))
+            return
+        rows, lines = [], []
+        for k, e in sorted(_missing.items(), key=lambda kv: -kv[1].get("ts", 0))[:30]:
+            label = f"{_MISS_AR.get(e['kind'], e['kind'])} {e.get('name') or e['key']}"
+            lines.append(f"• {label}  (طلبوه {e.get('n', 1)} مرة)")
+            rows.append([InlineKeyboardButton("➕ " + label[:40], callback_data=f"dt:fx:{_mh(k)}:{owner}")])
+        rows.append([InlineKeyboardButton("🧹 مسح القائمة", callback_data=f"dt:clr:0:{owner}"),
+                     InlineKeyboardButton("🔙", callback_data=f"dt:home:0:{owner}")])
+        await _dt_show(q, ctx, "⚠️ الناقص والمجهول:\n\n" + "\n".join(lines) +
+                       "\n\nاضغط على العنصر لإضافته. (الأطقم والأسلحة اللي يضيفها المصدر تنشال لحالها)",
+                       InlineKeyboardMarkup(rows))
+    elif act == "clr":
+        _missing.clear()
+        await _persist("missing_log", _missing)
+        await _dt_show(q, ctx, "🧹 انمسحت القائمة.", data_markup(owner))
+    elif act == "fx":
+        e = _find_missing(arg)
+        if not e:
+            await ctx.bot.send_message(chat_id, "هذا العنصر انحل أو انمسح.")
+            return
+        name = e.get("name") or ""
+        known = bool(name) and not name.startswith("Unknown set") and not name.startswith("Weapon ")
+        if e["kind"] == "set":
+            sid = e["key"] if e["key"].isdigit() else None
+            if known:
+                flow(step="d_set_p4", name=name, id=sid)
+                await ctx.bot.send_message(chat_id, f"➕ طقم {name}\n\nالصق نص تأثير الـ 4 قطع بالإنجليزي كما في اللعبة." + CANCEL_HINT)
+            else:
+                flow(step="d_set_name", id=sid)
+                await ctx.bot.send_message(chat_id, f"➕ طقم رقم {e['key']} (اسمه ما وصل)\n\nأرسل اسمه بالإنجليزي (إذا ما تعرفه اكتب أي اسم تتعرف عليه)." + CANCEL_HINT)
+        elif e["kind"] == "weapon":
+            wid = e["key"] if e["key"].isdigit() else None
+            if known:
+                flow(step="d_wp_text", name=name, id=wid)
+                await ctx.bot.send_message(chat_id, f"➕ سلاح {name}\n\nالصق نص الباسف بالإنجليزي (عند الريفاين اللي تبيه، R5 أحسن)." + CANCEL_HINT)
+            else:
+                flow(step="d_wp_name", id=wid)
+                await ctx.bot.send_message(chat_id, f"➕ سلاح رقم {e['key']}\n\nأرسل اسمه بالإنجليزي." + CANCEL_HINT)
+        elif e["kind"] == "char":
+            flow(step="d_kit_slot", name=name or e["key"])
+            await ctx.bot.send_message(chat_id, f"➕ {name or e['key']}\n\nاختر الخانة اللي تبي تضيف نصها:", reply_markup=_slot_markup(owner))
+        else:  # stack
+            flow(step="d_stk_n", key=e["key"], label=name)
+            await ctx.bot.send_message(chat_id, f"🔢 {name}\n\nهذا البف يتراكم والبوت ما قدر يقرا حده الأقصى (حسبه مرة وحدة).\nأرسل أقصى عدد ستاكات (رقم من 2 إلى 10)." + CANCEL_HINT)
+    elif act == "new":
+        if arg == "set":
+            flow(step="d_set_name", id=None)
+            await ctx.bot.send_message(chat_id, "➕ طقم جديد\n\nأرسل اسم الطقم بالإنجليزي." + CANCEL_HINT)
+        elif arg == "wp":
+            flow(step="d_wp_name", id=None)
+            await ctx.bot.send_message(chat_id, "➕ سلاح جديد\n\nأرسل اسم السلاح بالإنجليزي." + CANCEL_HINT)
+        else:
+            flow(step="d_kit_name")
+            await ctx.bot.send_message(chat_id, "➕ بفات شخصية\n\nأرسل اسم الشخصية بالإنجليزي مثل ما يظهر في البوت." + CANCEL_HINT)
+    elif act == "ks":
+        st = ctx.user_data.get("flow") or {}
+        if st.get("step") != "d_kit_slot" or arg not in buffs.KIT_SLOTS:
+            await ctx.bot.send_message(chat_id, "انتهت العملية. ابدأ من جديد من لوحة البيانات.")
+            return
+        st.update(step="d_kit_text", slot=arg)
+        await ctx.bot.send_message(chat_id, f"✅ {st['name']} / {_SLOT_AR.get(arg, arg)}\n\nالصق النص الإنجليزي من اللعبة." + CANCEL_HINT)
+    elif act == "man":
+        items = _manual_items()
+        if not items:
+            await _dt_show(q, ctx, "ما في شي مضاف يدوي.", data_markup(owner))
+            return
+        rows = [[InlineKeyboardButton("🗑 " + lab[:45], callback_data=f"dt:dl:{_mh(kind + '|' + key)}:{owner}")]
+                for kind, key, lab in items[:40]]
+        rows.append([InlineKeyboardButton("🔙", callback_data=f"dt:home:0:{owner}")])
+        await _dt_show(q, ctx, "📋 المضاف يدوي (اضغط للحذف):", InlineKeyboardMarkup(rows))
+    elif act == "dl":
+        for kind, key, _lab in _manual_items():
+            if _mh(kind + "|" + key) != arg:
+                continue
+            if kind == "set":
+                buffs.MANUAL_SET_DB.pop(key, None)
+                await _persist("manual_sets", buffs.MANUAL_SET_DB)
+            elif kind == "wp":
+                buffs.MANUAL_WEAPONS.pop(key, None)
+                await _persist("manual_weapons", buffs.MANUAL_WEAPONS)
+            elif kind == "kit":
+                buffs.MANUAL_KITS.pop(key, None)
+                await asyncio.to_thread(_save_kits)
+            else:
+                buffs.STACK_OVERRIDES.pop(key, None)
+                await _persist("stack_overrides", buffs.STACK_OVERRIDES)
+            break
+        await _dt_show(q, ctx, "تم الحذف ✅", data_markup(owner))
+    elif act == "upd":
+        await _dt_show(q, ctx, "⏳ جاري سحب الأطقم والأسلحة من المصدر... (ياخذ نص دقيقة)", None)
+        ok = await snapshot_refresh(force=True)
+        i = buffs.snapshot_info()
+        msg = (f"✅ تحدثت البيانات: {i['sets']} طقم، {i['weapons']} سلاح." if ok
+               else "❌ ما قدرت أسحب من المصدر الحين (الشبكة/GitHub). أبقيت على النسخة القديمة.")
+        await ctx.bot.send_message(chat_id, msg, reply_markup=data_markup(owner))
+    elif act == "sync":
+        ok, msg = await guide_ensure(force=True)
+        await ctx.bot.send_message(chat_id, ("✅ " if ok else "❌ ") + msg, reply_markup=data_markup(owner))
+    elif act == "info":
+        i, g = buffs.snapshot_info(), guide_link.snapshot_info()
+        age = "ما انسحبت للحين" if not i["ts"] else f"قبل {int((time.time() - i['ts']) / 3600)} ساعة"
+        await _dt_show(q, ctx, (
+            f"ℹ️ حالة البيانات\n\n"
+            f"• المصدر (genshin-db): {i['sets']} طقم، {i['weapons']} سلاح، آخر تحديث {age}\n"
+            f"• ساندوني: {g['count']} شخصية\n"
+            f"• مضاف يدوي: {len(buffs.MANUAL_SET_DB)} طقم، {len(buffs.MANUAL_WEAPONS)} سلاح، "
+            f"{len(buffs.MANUAL_KITS)} شخصية، {len(buffs.STACK_OVERRIDES)} تعديل ستاكات\n"
+            f"• ناقص حاليا: {len(_missing)}"), data_markup(owner))
+
+
+async def data_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE, st, text):
+    """خطوات الإضافة اليدوية (نصوص)"""
+    m, step, owner = upd.message, st["step"], upd.effective_user.id
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("📦 البيانات", callback_data=f"dt:home:0:{owner}")]])
+    if not text:
+        await m.reply_text("أرسل نص عادي." + CANCEL_HINT)
+        return
+    if step == "d_set_name":
+        st.update(name=text[:60], step="d_set_p4")
+        await m.reply_text(f"✅ {st['name']}\n\nالحين الصق نص تأثير الـ 4 قطع بالإنجليزي كما في اللعبة." + CANCEL_HINT)
+    elif step == "d_set_p4":
+        key = buffs.norm_key(st["name"])
+        buffs.MANUAL_SET_DB[key] = {"name": st["name"], "id": st.get("id"), "p4": text}
+        await _persist("manual_sets", buffs.MANUAL_SET_DB)
+        if missing_clear("set", st.get("id"), key):
+            await _persist("missing_log", _missing)
+        ctx.user_data.pop("flow", None)
+        got = await _preview_text(text, f"{st['name']} (4pc)")
+        await m.reply_text(f"تم حفظ طقم {st['name']} ✅\nالبفات اللي فهمتها: " +
+                           (got or "ما لقيت بف ستات بالنص (عادي لو الطقم بدون بفات ستات، وإلا تأكد من النص)."),
+                           reply_markup=back)
+    elif step == "d_wp_name":
+        st.update(name=text[:60], step="d_wp_text")
+        await m.reply_text(f"✅ {st['name']}\n\nالصق نص الباسف بالإنجليزي (عند الريفاين اللي تبيه، R5 أحسن)." + CANCEL_HINT)
+    elif step == "d_wp_text":
+        key = buffs.norm_key(st["name"])
+        buffs.MANUAL_WEAPONS[key] = {"name": st["name"], "id": st.get("id"), "text": text}
+        await _persist("manual_weapons", buffs.MANUAL_WEAPONS)
+        if missing_clear("weapon", st.get("id"), key):
+            await _persist("missing_log", _missing)
+        ctx.user_data.pop("flow", None)
+        got = await _preview_text(text, st["name"])
+        await m.reply_text(f"تم حفظ سلاح {st['name']} ✅\nالبفات اللي فهمتها: " + (got or "ما لقيت بف ستات بالنص."),
+                           reply_markup=back)
+    elif step == "d_kit_name":
+        st.update(name=text[:60], step="d_kit_slot")
+        await m.reply_text(f"✅ {st['name']}\n\nاختر الخانة اللي تبي تضيف نصها:", reply_markup=_slot_markup(owner))
+    elif step == "d_kit_slot":
+        await m.reply_text("اختر الخانة من الأزرار اللي فوق، أو اكتب الغاء.")
+    elif step == "d_kit_text":
+        key = buffs.norm_key(st["name"])
+        buffs.MANUAL_KITS.setdefault(key, {})[st["slot"]] = text
+        await asyncio.to_thread(_save_kits)
+        if missing_clear("char", key):
+            await _persist("missing_log", _missing)
+        ctx.user_data.pop("flow", None)
+        got = await _preview_text(text, f"{st['name']} {st['slot']}")
+        await m.reply_text(f"تم حفظ {st['name']} / {_SLOT_AR.get(st['slot'], st['slot'])} ✅\nالبفات اللي فهمتها: " +
+                           (got or "ما لقيت بف ستات (عادي لو ما فيه)."), reply_markup=back)
+    elif step == "d_stk_n":
+        if not text.isdigit() or not 1 <= int(text) <= 10:
+            await m.reply_text("أرسل رقم من 1 إلى 10." + CANCEL_HINT)
+            return
+        buffs.STACK_OVERRIDES[st["key"]] = int(text)
+        await _persist("stack_overrides", buffs.STACK_OVERRIDES)
+        missing_clear("stack", st["key"])
+        await _persist("missing_log", _missing)
+        ctx.user_data.pop("flow", None)
+        await m.reply_text(f"تم ✅ {st.get('label') or st['key']} = {text} ستاك.", reply_markup=back)
 
 
 async def cmd_panel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):

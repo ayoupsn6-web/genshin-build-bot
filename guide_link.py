@@ -10,6 +10,7 @@
 
 الملف ما يستورد شيء من bot.py (بدون مكتبات خارجية) عشان يكون سهل الاختبار.
 """
+import difflib
 import json
 import os
 import re
@@ -227,12 +228,51 @@ def _buff_amount(b, fp):
     return 0.0
 
 
+def _alloc_pools(fp, targets, buffs, panel_all):
+    """بفات مجمّعة (pool): N أعضاء يتقاسمها أكثر من بف. نوزعها واحد واحد على الستات الأبعد عن المطلوب."""
+    if not any(b.get("pool") for b in buffs or []):
+        return list(buffs or [])
+    tmap = {t["stat"]: t for t in targets}
+    run = {st: panel_all.get(st, 0) for st in tmap}
+    out = []
+    for b in buffs:
+        if not b.get("pool"):
+            out.append(b)
+            if b.get("stat") in run:
+                run[b["stat"]] += _buff_amount(b, fp)
+    pools = {}
+    for b in buffs:
+        if b.get("pool"):
+            pools.setdefault(b["pool"], []).append(b)
+    for items in pools.values():
+        cnt = [0] * len(items)
+        for _ in range(items[0].get("pool_n") or 1):
+            best, best_short, unit = None, 1e-9, 0.0
+            for i, b in enumerate(items):
+                t = tmap.get(b["stat"])
+                u = _buff_amount(dict(b, stacks=1), fp)
+                if not t or u <= 0 or t["lo"] <= 0:
+                    continue
+                short = (t["lo"] - run[b["stat"]]) / t["lo"]
+                if short > best_short:
+                    best, best_short, unit = i, short, u
+            if best is None:
+                break
+            cnt[best] += 1
+            run[items[best]["stat"]] += unit
+        for b, n in zip(items, cnt):
+            if n:
+                out.append(dict(b, stacks=n))
+    return out
+
+
 def evaluate_stats(fp, targets, buffs=None):
     """
     يرجع (rows, overall%). كل صف: stat, panel, buff, actual, lo, hi, pct, status(ok/near/low/over), srcs
     panel = ستات البروفايل، buff = مجموع البفات (سلاح/طقم/مهارات/تحويلات)، actual = panel + buff.
     """
     panel_all = actual_stats(fp)
+    buffs = _alloc_pools(fp, targets, buffs, panel_all)
     rows = []
     for t in targets:
         st, lo, hi = t["stat"], t["lo"], t["hi"]
@@ -243,7 +283,8 @@ def evaluate_stats(fp, targets, buffs=None):
             amt = _buff_amount(b, fp)
             if amt > 0 or (b.get("info_only") and b.get("alt_val")):
                 item = {"src": b.get("src", "?"), "amt": amt, "stack": bool(b.get("stack")),
-                        "stacks": max(int(b.get("stacks") or 1), 1)}
+                        "stacks": max(int(b.get("stacks") or 1), 1), "pool": bool(b.get("pool")),
+                        "uncertain": bool(b.get("uncertain"))}
                 if b.get("alt_val"):  # بف يتغير حسب دور الشخصية (DPS / سبورت)
                     item["alt"], item["alt_label"] = b["alt_val"] * item["stacks"], b.get("alt_label", "if DPS")
                 srcs.append(item)
@@ -308,6 +349,12 @@ def stat_categories(text):
     return cats
 
 
+def _near(k, keys, cutoff=0.88):
+    if k in keys:
+        return True
+    return bool(k) and bool(difflib.get_close_matches(k, list(keys), n=1, cutoff=cutoff))
+
+
 def check_gear(char, weapon_name, sets, mains):
     """
     weapon_name: اسم السلاح المركّب بالإنجليزي (أو "")
@@ -320,7 +367,8 @@ def check_gear(char, weapon_name, sets, mains):
     wl = [norm_key(w.get("n")) for w in (char.get("weapons") or []) if w.get("n")]
     if wl and weapon_name:
         k = norm_key(weapon_name)
-        if k in wl:
+        if _near(k, wl):
+            k = k if k in wl else difflib.get_close_matches(k, wl, n=1, cutoff=0.88)[0]
             out.append(("ok", "weapon", {"name": weapon_name, "rank": wl.index(k) + 1}))
         else:
             out.append(("warn", "weapon", {"name": weapon_name}))
@@ -328,7 +376,7 @@ def check_gear(char, weapon_name, sets, mains):
     rl = {norm_key(a.get("n")) for a in (char.get("artifacts") or []) if a.get("n")}
     active = {n: c for n, c in sets.items() if c >= 2}
     if rl and active:
-        bad = [n for n in active if norm_key(n) not in rl]
+        bad = [n for n in active if not _near(norm_key(n), rl)]
         if bad:
             out.append(("warn", "sets", {"names": bad}))
         else:
