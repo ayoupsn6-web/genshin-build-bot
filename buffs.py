@@ -38,16 +38,72 @@ def _get(url, timeout=8):
         return json.loads(r.read().decode("utf-8"))
 
 
+JSD_FLAT = "https://data.jsdelivr.com/v1/package/gh/theBowja/genshin-db@main/flat"
+
+
 def _keys(kind):
     t = _dirs.get(kind)
     if t and time.time() - t[0] < TTL_OK:
         return t[1]
+    keys = None
     try:
         keys = [x["name"][:-5] for x in _get(GDB_API + kind) if x["name"].endswith(".json")]
+    except Exception:
+        # api.github.com بدون توكن له ريت ليمت (60 طلب/ساعة لكل IP، وسيرفرات Render مشتركة): نجرب jsDelivr
+        try:
+            pre = f"/src/data/English/{kind}/"
+            keys = [f["name"][len(pre):-5] for f in _get(JSD_FLAT, timeout=25).get("files", [])
+                    if f["name"].startswith(pre) and f["name"].endswith(".json")]
+        except Exception:
+            keys = None
+    if keys:
         _dirs[kind] = (time.time(), keys)
         return keys
-    except Exception:
-        return t[1] if t else []
+    return t[1] if t else []
+
+
+# ----------------------------------------------------------------------
+# فهرس الأرقام: رقم السلاح / رقم الطقم (setId) -> الاسم الإنجليزي
+# يحل مشكلة "Unknown set 123..." لما loc.json (Enka) ما فيه الاسم الجديد بعد.
+# genshin-db يحط "id" داخل كل ملف سلاح/طقم، وEnka يعطينا نفس الرقم.
+# ----------------------------------------------------------------------
+_ids = {}  # kind -> (time, {id(str): name})
+TTL_IDS = 24 * 3600
+
+
+def id_name(kind, i):
+    """من الكاش فقط (بدون شبكة). يرجع None إذا ما انحمل الفهرس"""
+    t = _ids.get(kind)
+    return t[1].get(str(i)) if t and i is not None else None
+
+
+def ids_loaded(kind):
+    t = _ids.get(kind)
+    return bool(t and time.time() - t[0] < TTL_IDS)
+
+
+def load_ids(kind):
+    """يبني فهرس id->name بسحب كل ملفات الفئة بالتوازي (مرة كل 24 ساعة). متزامن: نادِه بـ to_thread"""
+    if ids_loaded(kind):
+        return _ids[kind][1]
+    keys = _keys(kind)
+    out = {}
+
+    def one(k):
+        try:
+            d = _get(f"{GDB}{kind}/{k}.json", timeout=10)
+            return d.get("id"), d.get("name")
+        except Exception:
+            return None, None
+
+    if keys:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for i, n in ex.map(one, keys):
+                if i is not None and n:
+                    out[str(i)] = n
+    if out:
+        _ids[kind] = (time.time(), out)
+    return out
 
 
 def fetch(kind, name):
@@ -112,6 +168,24 @@ def sentences(t):
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+|·", clean(t)) if s.strip()]
 
 
+# "Normal/Charged/Plunging Attack (DMG)" و "ATK SPD" و "Physical ATK DMG" مو ستات ATK.
+# كان البوت يقراها ATK ويزود الأتاك زيادة (مثل Gladiator's Finale = +35% ATK غلط).
+_ATK_NOISE = re.compile(
+    r"\b(?:normal|charged|plunging)(?:\s*(?:,|/|and|or|&)\s*(?:normal|charged|plunging))*\s+(?:attacks?|atk)\b(?:\s*(?:dmg|damage|spd|speed)\b)?"
+    r"|\b(?:attack|atk)\s*(?:spd|speed)\b"
+    r"|\bphysical\s+(?:attack|atk)\b(?:\s*(?:dmg|damage)\b)?"
+    r"|\b(?:attack|atk)\s+(?:dmg|damage)\b",
+    re.I,
+)
+
+
+def _scrub(s):
+    return _ATK_NOISE.sub("NormHit", s)
+
+
+_TIERS = re.compile(r"((?:\s*/\s*\d+(?:\.\d+)?\s*%?)+)")
+
+
 def _match_stat(s, pat):
     """يرجع (قيمة, نسبة؟) لأول بف يطابق، أو None"""
     forms = (
@@ -125,7 +199,12 @@ def _match_stat(s, pat):
             tail = s[m.end(): m.end() + 60]
             if _OF_STAT.match(tail):  # "ATK by 0.5% of Max HP" = تحويل، مو بف مباشر
                 continue
-            return float(m.group(1)), m.group(2) == "%"
+            val, pct = float(m.group(1)), m.group(2) == "%"
+            tm = _TIERS.match(s[m.end():])  # مستويات "7%/16%/25%" أو "24/48/80%": ناخذ الأعلى (الستاكات كاملة)
+            if tm:
+                last = re.findall(r"\d+(?:\.\d+)?\s*%?", tm.group(1))[-1]
+                val, pct = float(re.match(r"\d+(?:\.\d+)?", last).group(0)), pct or "%" in last
+            return val, pct
     return None
 
 
@@ -159,10 +238,13 @@ def extract(text, src, kind):
     for i, s in enumerate(sents):
         if _TEAM_EXCL.search(s):
             continue
+        ms = _scrub(s)
         for stat, pat in _STATS:
-            r = _match_stat(s, pat)
+            r = _match_stat(ms, pat)
             if not r:
                 continue
+            if stat == "EM" and re.search(r"(?:characters|members)\s+(?:of|with)\s+(?:other|different)\s+Elemental", s, re.I):
+                continue  # مثل C1 أناستاسيا: EM لشخصيات من عنصر ثاني، مو لها
             val, pct = r
             if stat in ("CR", "CD", "ER") and not pct:
                 continue
@@ -236,7 +318,7 @@ def extract_conv(text, src_name, kind):
     out = []
     last_tgt = None
     for s in sentences(text):
-        s = _TEAM_CUT.split(s)[0]
+        s = _scrub(_TEAM_CUT.split(s)[0])
         if _TEAM_EXCL.search(s):
             continue
         cb = _CAP_BASE.search(s)
@@ -323,6 +405,8 @@ def resolve(fp, found):
     plain = [b for b in found if not b.get("conv")]
     convs = [b for b in found if b.get("conv")]
     for b in plain:  # البفات المباشرة تدخل في المصدر
+        if b.get("info_only"):
+            continue
         st = b["stat"]
         if st in tot:
             v = b["val"] * max(int(b.get("stacks") or 1), 1)
@@ -357,8 +441,14 @@ def weapon_buffs(name, refine):
     d = fetch("weapons", name)
     if not d:
         return None
-    params = d.get(f"r{max(1, min(int(refine or 1), 5))}") or d.get("r1") or []
-    txt = fill(d.get("effect") or "", params)
+    n = max(1, min(int(refine or 1), 5))
+    r = d.get(f"r{n}") or d.get("r1")
+    if isinstance(r, dict):  # الصيغة الجديدة: r1..r5 = {description, values} والنص جاهز بالأرقام
+        txt = r.get("description") or ""
+    else:  # الصيغة القديمة: effect فيه {0} و r1..r5 = قائمة قيم
+        txt = fill(d.get("effect") or "", r or [])
+    if not txt:
+        return None  # نص فاضي = ما قدرنا نقراه (نبلغ المستخدم بدل ما نسكت)
     return extract(txt, name, "weapon") + extract_conv(txt, name, "weapon")
 
 
@@ -388,34 +478,77 @@ def artifact_buffs(set_name):
     return extract(txt, nm, "artifact") + extract_conv(txt, nm, "artifact")
 
 
+# ----------------------------------------------------------------------
+# بيانات شخصية يدوية (للشخصيات الجديدة اللي genshin-db ما حدّثها بعد)
+# تُستخدم فقط لما المصدر ما عنده هذي الخانة؛ إذا المصدر تحدّث ياخذ بياناته هو تلقائي.
+# الشكل: {norm_key(اسم الشخصية): {خانة: نص}} والخانات: p1 p2 p3 (باسف) / s (سكل) / b (برست) / c1..c6 (كونستليشن)
+# البوت يحمّلها من قاعدته عند التشغيل (buffs.MANUAL_KITS.update(...)).
+# ----------------------------------------------------------------------
+MANUAL_KITS = {}
+KIT_SLOTS = {"p1": "passive1", "p2": "passive2", "p3": "passive3", "s": "combat2", "b": "combat3",
+             **{f"c{i}": f"c{i}" for i in range(1, 7)}}
+
+
+def _kit_item_flags(items, nm, d):
+    # بف يتوزع لو في أحد مختوم (Sealed): الـDPS ياخذ نصيب الكل = 4× (مثل The Radiant Reign of Night)
+    dl = d.lower()
+    if ("sealed" in dl and ("split" in dl or "divid" in dl)) or norm_key(nm) == "theradiantreignofnight":
+        for it in items:
+            if it["stat"] == "CD" and it["pct"]:
+                # سبورت وانختمت = ما ياخذ البف (يتقسم على التيم)، DPS = ياخذ نصيب الكل (4×).
+                # ما نحسب الـ12% في الستات؛ نعرض رقم الـDPS كمعلومة فقط.
+                it["alt_val"], it["alt_label"] = it["val"] * 4, "if DPS"
+                it["info_only"] = True
+    return items
+
+
+def kit_status(char_name_en):
+    """(auto_ok, manual_slots): هل المصدر عنده بيانات الشخصية؟ وكم خانة يدوية مخزنة لها"""
+    talents = fetch("talents", char_name_en) or {}
+    auto_ok = any(clean((talents.get(k) or {}).get("description")) for k in ("passive1", "passive2", "passive3"))
+    return auto_ok, sorted((MANUAL_KITS.get(norm_key(char_name_en)) or {}).keys())
+
+
 def kit_buffs(char_name_en, cons, talent_level=10):
+    """
+    بفات الشخصية. يرجع None إذا الشخصية جديدة (المصدر ما عنده بياناتها ولا في بيانات يدوية) عشان البوت
+    يقول للمستخدم "استنى التحديث" بدل ما يعطيه أرقام ناقصة. لكل خانة: المصدر أول، واليدوي فقط إذا المصدر فاضي.
+    """
     key = norm_key(char_name_en)
     if not key:
         return None
-    talents = fetch("talents", char_name_en)
-    if not talents:
+    man = MANUAL_KITS.get(key) or {}
+    talents = fetch("talents", char_name_en) or {}
+    consts = (fetch("constellations", char_name_en) or {}) if int(cons or 0) > 0 else {}
+    auto_ok = any(clean((talents.get(k) or {}).get("description")) for k in ("passive1", "passive2", "passive3"))
+    if not auto_ok and not man:
         return None
     out = []
-    for k in ("passive1", "passive2", "passive3"):
+    for slot, k in (("p1", "passive1"), ("p2", "passive2"), ("p3", "passive3")):
         t = talents.get(k) or {}
-        nm, d = t.get("name") or k, t.get("description") or ""
-        items = extract(d, nm, "passive")
-        # بف يتوزع لو في أحد مختوم (Sealed): الـDPS ياخذ نصيب الكل = 4× (مثل The Radiant Reign of Night)
-        if ("sealed" in d.lower() and "split" in d.lower()) or norm_key(nm) == "theradiantreignofnight":
-            for it in items:
-                if it["stat"] == "CD" and it["pct"]:
-                    it["alt_val"], it["alt_label"] = it["val"] * 4, "if DPS"
+        d, nm = t.get("description") or "", t.get("name") or k
+        if not clean(d) and man.get(slot):
+            d, nm = man[slot], f"Passive {slot[1]} (manual)"
+        if not clean(d):
+            continue
+        items = _kit_item_flags(extract(d, nm, "passive"), nm, d)
         out += items + extract_conv(d, nm, "passive")
-    for k in ("combat2", "combat3"):  # السكل والبرست (فيها تحويلات مثل هوتاو)
+    for slot, k in (("s", "combat2"), ("b", "combat3")):  # السكل والبرست (فيها تحويلات مثل هوتاو)
         t = talents.get(k) or {}
-        nm = t.get("name") or k
-        out += extract_conv(t.get("description") or "", nm, "talent") + label_convs(t, nm, "talent", talent_level)
-    consts = fetch("constellations", char_name_en) or {}
+        d, nm = t.get("description") or "", t.get("name") or k
+        if clean(d):
+            out += extract_conv(d, nm, "talent") + label_convs(t, nm, "talent", talent_level)
+        elif man.get(slot):
+            nm = f"{'Skill' if slot == 's' else 'Burst'} (manual)"
+            out += extract(man[slot], nm, "talent") + extract_conv(man[slot], nm, "talent")
     for i in range(1, min(int(cons or 0), 6) + 1):
         c = consts.get(f"c{i}") or {}
-        nm = f"C{i} {c.get('name') or ''}".strip()
         d = c.get("effect") or c.get("description") or ""
-        out += extract(d, nm, "const") + extract_conv(d, nm, "const")
+        nm = f"C{i} {c.get('name') or ''}".strip()
+        if not clean(d) and man.get(f"c{i}"):
+            d, nm = man[f"c{i}"], f"C{i} (manual)"
+        if clean(d):
+            out += extract(d, nm, "const") + extract_conv(d, nm, "const")
     return out
 
 

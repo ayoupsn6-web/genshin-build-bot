@@ -215,6 +215,8 @@ _BUFF_BASE = {"HP": "1", "ATK": "4", "DEF": "7"}  # البيس (شخصية + س�
 
 def _buff_amount(b, fp):
     """مقدار البف بوحدة الستات نفسها (رقم لـ HP/ATK/DEF/EM، ونقاط مئوية لـ CR/CD/ER)"""
+    if b.get("info_only"):  # بف يتغير حسب الدور (مثل الباسف اللي يتقسم): معلومة بس، ما ينحسب
+        return 0.0
     st, val = b.get("stat"), b.get("val", 0) * max(int(b.get("stacks") or 1), 1)  # البف × عدد الستاكات
     if st in _BUFF_BASE:
         return val / 100 * fp.get(_BUFF_BASE[st], 0) if b.get("pct") else val
@@ -239,7 +241,7 @@ def evaluate_stats(fp, targets, buffs=None):
             if b.get("stat") != st:
                 continue
             amt = _buff_amount(b, fp)
-            if amt > 0:
+            if amt > 0 or (b.get("info_only") and b.get("alt_val")):
                 item = {"src": b.get("src", "?"), "amt": amt, "stack": bool(b.get("stack")),
                         "stacks": max(int(b.get("stacks") or 1), 1)}
                 if b.get("alt_val"):  # بف يتغير حسب دور الشخصية (DPS / سبورت)

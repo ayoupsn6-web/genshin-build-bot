@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import logging
 import math
 import os
@@ -630,7 +631,10 @@ def weapon_name(item):
     if n:
         return n
     n = ((_store["weapons"] or {}).get(wid) or {}).get("name")
-    return n or f"Weapon {wid}"
+    if n:
+        return n
+    # سلاح جديد ما وصل اسمه: نجيبه من فهرس genshin-db بالرقم (يتحمل قبل التقييم)
+    return buffs.id_name("weapons", wid) or f"Weapon {wid}"
 
 
 def pfp_url(player):
@@ -2814,6 +2818,83 @@ async def guide_ensure(force=False):
     return await asyncio.to_thread(guide_link.refresh_sync, _guide_save, force)
 
 
+def _load_kits():
+    """بيانات الشخصيات الجديدة اللي يضيفها الأدمن يدوي (تُستخدم فقط لما genshin-db ما عنده الخانة)"""
+    try:
+        buffs.MANUAL_KITS.clear()
+        buffs.MANUAL_KITS.update(json.loads(_settings.get("manual_kits") or "{}"))
+    except Exception:
+        log.exception("manual kits load failed")
+
+
+def _save_kits():
+    set_setting("manual_kits", json.dumps(buffs.MANUAL_KITS, ensure_ascii=False))
+
+
+_KIT_HELP = (
+    "إضافة بيانات شخصية جديدة يدوي (تُستخدم فقط لين يتحدث المصدر، وبعدها يعتمد على المصدر تلقائي):\n\n"
+    "/kitadd اسم_الشخصية الخانة النص\n"
+    "الخانات: p1 p2 p3 = الباسفات، s = السكل، b = البرست، c1..c6 = الكونستليشن\n"
+    "الاسم بالإنجليزي مثل ما يظهر في البوت، والنص انسخه من اللعبة بالإنجليزي.\n"
+    "مثال:\n/kitadd Anastasya p1 All party members gain Accolades ... increasing their CRIT DMG by 12%.\n\n"
+    "/kitlist [الاسم]  عرض المخزن\n/kitdel الاسم [الخانة]  حذف"
+)
+
+
+async def cmd_kitadd(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    args = ctx.args or []
+    idx = next((i for i, a in enumerate(args) if i >= 1 and a.lower() in buffs.KIT_SLOTS), None)
+    if idx is None or idx + 1 >= len(args):
+        await upd.message.reply_text(_KIT_HELP)
+        return
+    name, slot, text = " ".join(args[:idx]), args[idx].lower(), " ".join(args[idx + 1:])
+    key = buffs.norm_key(name)
+    if not key:
+        await upd.message.reply_text(_KIT_HELP)
+        return
+    buffs.MANUAL_KITS.setdefault(key, {})[slot] = text
+    await asyncio.to_thread(_save_kits)
+    found = await asyncio.to_thread(buffs.extract, text, "x", "p")
+    conv = await asyncio.to_thread(buffs.extract_conv, text, "x", "p")
+    got = [f"{b['stat']} +{b['val']:g}{'%' if b['pct'] else ''}" for b in found] + [
+        f"{b['from']}→{b['stat']} ×{b['ratio']:g}" for b in conv]
+    await upd.message.reply_text(
+        f"تم: {name} / {slot} ✅\nالبفات اللي فهمتها من النص: " + ("، ".join(got) if got else "ما لقيت بف ستات (عادي لو ما فيه)")
+    )
+
+
+async def cmd_kitlist(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    key = buffs.norm_key(" ".join(ctx.args or []))
+    rows = [f"{k}: {', '.join(sorted(v))}" for k, v in buffs.MANUAL_KITS.items() if (not key or k == key) and v]
+    await upd.message.reply_text("\n".join(rows) if rows else "ما في بيانات يدوية.")
+
+
+async def cmd_kitdel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(upd):
+        return
+    args = ctx.args or []
+    if not args:
+        await upd.message.reply_text(_KIT_HELP)
+        return
+    slot = args[-1].lower() if len(args) > 1 and args[-1].lower() in buffs.KIT_SLOTS else None
+    key = buffs.norm_key(" ".join(args[:-1] if slot else args))
+    if key not in buffs.MANUAL_KITS:
+        await upd.message.reply_text("ما لقيت هذي الشخصية في المخزن.")
+        return
+    if slot:
+        buffs.MANUAL_KITS[key].pop(slot, None)
+        if not buffs.MANUAL_KITS[key]:
+            buffs.MANUAL_KITS.pop(key, None)
+    else:
+        buffs.MANUAL_KITS.pop(key, None)
+    await asyncio.to_thread(_save_kits)
+    await upd.message.reply_text("تم الحذف ✅")
+
+
 def _guide_restore():
     txt = _settings.get(guide_link.SETTING_KEY)
     if txt and guide_link.restore_from_text(txt):
@@ -2824,14 +2905,36 @@ def _guide_restore():
 EXTRA_SET_NAMES = {}
 
 
+def _art_set_id(a):
+    """رقم الطقم (مثل 15049): من flat.setId، وإذا مو موجود من اسم أيقونة القطعة UI_RelicIcon_15049_4"""
+    f = a.get("flat") or {}
+    sid = f.get("setId")
+    if sid:
+        return str(sid)
+    m = re.search(r"RelicIcon_(\d+)_", str(f.get("icon") or ""))
+    return m.group(1) if m else None
+
+
+def _art_set_name(a):
+    f = a.get("flat") or {}
+    h = f.get("setNameTextMapHash")
+    n = (_store["loc"] or {}).get(str(h)) if h is not None else None
+    if not n and h is not None:
+        n = EXTRA_SET_NAMES.get(str(h)) or buffs.id_name("artifacts", _art_set_id(a))
+    return n, h
+
+
+def sets_need_ids(arts):
+    return any(not n and h is not None for n, h in map(_art_set_name, arts))
+
+
 def equipped_sets(arts):
     out = {}
     for a in arts:
-        h = (a.get("flat") or {}).get("setNameTextMapHash")
-        n = (_store["loc"] or {}).get(str(h)) if h is not None else None
+        n, h = _art_set_name(a)
         if not n and h is not None:
-            # طقم جديد ما وصل اسمه لمصادر الأسماء: نعده باسم مؤقت عشان ما يضيع، ونعرضه عشان نضيفه يدوي
-            n = EXTRA_SET_NAMES.get(str(h)) or f"Unknown set {h}"
+            # اسم الطقم ما وصل لا من loc.json ولا من فهرس genshin-db: نعده باسم مؤقت عشان ما يضيع
+            n = f"Unknown set {h}"
         if n:
             out[n] = out.get(n, 0) + 1
     return out
@@ -2892,6 +2995,9 @@ def render_build_rating(rows, overall, name_latin, level, cons, element, source_
             # السطر: ستات البروفايل بلون عادي، وكل بف بلون مصدره (والرقم بين قوسين = لو DPS)
             parts = [(fm(r["panel"]), (225, 220, 250))]
             for sname, e in agg.items():
+                if e["amt"] <= 0 and e["alt"]:  # بف مشروط بالدور: ما ينحسب، نعرضه بس
+                    parts.append((f"({fm(e['alt'])} {e['alt_label']})", colors[sname]))
+                    continue
                 txt = "+" + fm(e["amt"])
                 if e["stacks"] > 1:
                     txt += f" (x{e['stacks']})"
@@ -3003,6 +3109,12 @@ def _guide_buff_notes(rows):
         for s in r["srcs"]:
             amt = guide_link.fmt(r["stat"], s["amt"])
             lab = en(guide_link.STAT_LABEL.get(r["stat"], r["stat"]))
+            if s["amt"] <= 0 and s.get("alt"):
+                out.append(
+                    f"• {en(guide_link.fmt(r['stat'], s['alt']))} {lab} من {en(s['src'])} "
+                    f"لو كانت {en(s.get('alt_label') or 'DPS')} فقط (غير محسوب: سبورت وانختمت = يتقسم على التيم)"
+                )
+                continue
             tail = " (يتراكم، حسبته مرة وحدة)" if s["stack"] else ""
             if s.get("stacks", 1) > 1:
                 tail = f" (محسوب على {en(str(s['stacks']))} ستاك، كل ستاك {en(guide_link.fmt(r['stat'], s['amt'] / s['stacks']))})"
@@ -3085,10 +3197,21 @@ async def guide_rating_flow(q, ctx, parts):
     fp = avatar.get("fightPropMap") or {}
     cons = len(avatar.get("talentIdList") or [])
     weapon, arts = split_equipment(avatar)
+    # أسماء أطقم/أسلحة جديدة ما هي في loc.json: نحمّل فهرس الأرقام من genshin-db (مرة كل 24 ساعة)
+    try:
+        if sets_need_ids(arts):
+            await _stage("set_ids", asyncio.to_thread(buffs.load_ids, "artifacts"), 40)
+        if weapon and weapon_name(weapon).startswith("Weapon "):
+            await _stage("weapon_ids", asyncio.to_thread(buffs.load_ids, "weapons"), 40)
+    except Exception:
+        log.exception("id index load failed; continuing")
     sets = equipped_sets(arts)
 
     # ---- البفات: مهارات الشخصية + السلاح (حسب الرفاين) + الطقم 4 قطع ----
     wname = weapon_name(weapon) if weapon else ""
+    unk_weapon = bool(wname) and wname.startswith("Weapon ")
+    if unk_weapon:
+        wname = ""
     aff = list((((weapon or {}).get("weapon") or {}).get("affixMap") or {}).values())
     refine = (aff[0] + 1) if aff else 1
     try:
@@ -3104,6 +3227,15 @@ async def guide_rating_flow(q, ctx, parts):
     except Exception:
         log.exception("buffs collect failed")
         found, missing = [], ["كل البفات"]
+
+    if any(m.startswith("مهارات الشخصية") for m in missing):
+        await ctx.bot.send_message(
+            chat_id,
+            f"⏳ {name} شخصية جديدة، وبياناتها (الباسفات والكونستليشن والمهارات) لسه ما تحدثت في المصدر، "
+            "فما أقدر أحسب بلدها بشكل صحيح الحين.\n"
+            "استنى لين يتحدث المصدر وجرب مرة ثانية. (إذا كان المصدر ما رد بس، جرب بعد شوي.)",
+        )
+        return
 
     rows, overall = guide_link.evaluate_stats(fp, targets, found)
     # تأكد إن guide_link فعلا حسب بفات التحويل (مسطّحة)، وإلا نضيفها على الستات مباشرة
@@ -3144,7 +3276,8 @@ async def guide_rating_flow(q, ctx, parts):
             f = a.get("flat") or {}
             if f.get("equipType"):
                 mains[f["equipType"]] = (f.get("reliquaryMainstat") or {}).get("mainPropId", "")
-        checks = guide_link.check_gear(char, wname, sets, mains)
+        known_sets = {n: c for n, c in sets.items() if not n.startswith("Unknown set")}
+        checks = guide_link.check_gear(char, wname, known_sets, mains)
         notes += _guide_gear_notes(checks)
     text = f"ملاحظات على بلد {name}:\n\n" + "\n\n".join(f"{ic} {t}" for ic, t in notes)
     bl = _guide_buff_notes(rows) + manual_notes
@@ -3152,8 +3285,14 @@ async def guide_rating_flow(q, ctx, parts):
         text += "\n\n🔼 البفات المحسوبة مع ستات البروفايل:\n" + "\n".join(bl)
     if sets:
         text += "\n\n🧩 الأطقم: " + "، ".join(f"{en(n)} ×{c}" for n, c in sets.items())
+    pending = []
+    if unk_weapon:
+        pending.append("السلاح (جديد ولسه ما تحدث اسمه في المصدر)")
+    pending += [f"طقم {n.replace('Unknown set ', '')} (جديد ولسه ما تحدث)" for n in sets if n.startswith("Unknown set")]
+    if pending:
+        text += "\n\n⏳ لسه ما تحدثت في المصدر، فما انحسبت بفاتها وما انفحصت: " + "، ".join(en(m) for m in pending)
     if missing:
-        text += "\n\n⚠️ ما قدرت أجيب بفات: " + "، ".join(en(m) for m in missing)
+        text += "\n\n⏳ ما لقيت بفاتها في المصدر (جديدة، أو تعذر الاتصال): " + "، ".join(en(m) for m in missing)
     text += (
         "\n\nالبفات تفترض إن كل الشروط شغالة (الدايمة والشرطية)، لأن البروفايل ما يحسبها لين تستخدم الشخصية. "
         "الدرجة تعتمد على قرب ستاتك من المطلوب، والأسلحة والقطع ملاحظات فقط."
@@ -4243,6 +4382,7 @@ async def newchar_loop(app):
 async def post_init(app):
     _BOT[0] = app.bot
     app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
+    _load_kits()
     if guide_link.enabled():
         _guide_restore()
         app.bot_data["guide_task"] = asyncio.create_task(guide_ensure(force=True))
@@ -4316,6 +4456,9 @@ def main():
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("rating", cmd_rating))
     app.add_handler(CommandHandler("syncguide", cmd_syncguide))
+    app.add_handler(CommandHandler("kitadd", cmd_kitadd))
+    app.add_handler(CommandHandler("kitlist", cmd_kitlist))
+    app.add_handler(CommandHandler("kitdel", cmd_kitdel))
     app.add_handler(CommandHandler("setname", cmd_setname))
     app.add_handler(CommandHandler("delchar", cmd_delchar))
     app.add_handler(CommandHandler("chars", cmd_chars))
