@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 
+import buffs
 import guide_link
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -205,9 +206,9 @@ def set_setting(k, v):
 
 RATING_MODES = ["off", "test", "on"]
 RATING_LABELS = {
-    "off": "⭐ تقييم القطع: مطفي ❌",
-    "test": "⭐ تقييم القطع: تجريبي (أنا بس) 🧪",
-    "on": "⭐ تقييم القطع: شغال للكل ✅",
+    "off": "🎯 تقييم البلد: مطفي ❌",
+    "test": "🎯 تقييم البلد: تجريبي (أنا بس) 🧪",
+    "on": "🎯 تقييم البلد: شغال للكل ✅",
 }
 
 
@@ -2770,7 +2771,7 @@ async def on_text(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ----------------------------------------------------------------------
-# تقييم الشخصية (Character Rating) v2: أسئلة مبنية على مهارات الشخصية الفعلية
+# مساعدات صغيرة لتقييم البلد
 # ----------------------------------------------------------------------
 _LRI, _PDI = "\u2066", "\u2069"
 
@@ -2780,43 +2781,8 @@ def en(t):
     return f"{_LRI}{t}{_PDI}"
 
 
-_SLOT_EN = {
-    "EQUIP_BRACER": "Flower", "EQUIP_NECKLACE": "Plume", "EQUIP_SHOES": "Sands",
-    "EQUIP_RING": "Goblet", "EQUIP_DRESS": "Circlet",
-}
-_ELEM_DMG_PROP = {
-    "Fire": "FIGHT_PROP_FIRE_ADD_HURT", "Water": "FIGHT_PROP_WATER_ADD_HURT",
-    "Electric": "FIGHT_PROP_ELEC_ADD_HURT", "Ice": "FIGHT_PROP_ICE_ADD_HURT",
-    "Wind": "FIGHT_PROP_WIND_ADD_HURT", "Rock": "FIGHT_PROP_ROCK_ADD_HURT",
-    "Grass": "FIGHT_PROP_GRASS_ADD_HURT",
-}
 _ELEM_EN = {"Fire": "Pyro", "Water": "Hydro", "Electric": "Electro", "Ice": "Cryo",
             "Wind": "Anemo", "Rock": "Geo", "Grass": "Dendro"}
-_SCALE_PROPS = {
-    "HP": ("FIGHT_PROP_HP_PERCENT", "FIGHT_PROP_HP"),
-    "ATK": ("FIGHT_PROP_ATTACK_PERCENT", "FIGHT_PROP_ATTACK"),
-    "DEF": ("FIGHT_PROP_DEFENSE_PERCENT", "FIGHT_PROP_DEFENSE"),
-    "EM": ("FIGHT_PROP_ELEMENT_MASTERY", "FIGHT_PROP_ELEMENT_MASTERY"),
-}
-_PCT_TO_SCALE = {v[0]: k for k, v in _SCALE_PROPS.items()}
-
-# خيارات الأزرار (حد أقصى 10 عشان كل إجابة رقم واحد)
-GRID_CR = [0, 5, 10, 15, 20, 25, 30, 40, 50, 60]
-GRID_CD = [0, 10, 20, 30, 40, 50, 60, 80, 100, 120]
-GRID_PCT = [0, 10, 20, 30, 40, 50, 60, 80, 100, 120]  # ATK% / DEF%
-GRID_HP = [0, 10, 20, 25, 30, 40, 50, 60, 80, 100]
-GRID_EM = [0, 25, 50, 75, 100, 150, 200, 250, 300, 400]
-
-_GDB = "https://raw.githubusercontent.com/theBowja/genshin-db/main/src/data/English/"
-_KIT_CACHE = {}  # key -> (time, kit or None)
-_GDB_KEYS = {"t": 0.0, "keys": []}
-
-_STAT_PATTERNS = [("CR", r"CRIT Rate"), ("CD", r"CRIT DMG"), ("EM", r"Elemental Mastery"),
-                  ("ER", r"Energy Recharge"), ("ATK", r"ATK"), ("HP", r"Max HP"), ("DEF", r"DEF")]
-_NUM = r"(\d+(?:\.\d+)?)\s*(%?)"
-_REACTION_WORDS = ["Swirl", "Bloom", "Hyperbloom", "Burgeon", "Quicken", "Aggravate", "Spread",
-                   "Burning", "Vaporize", "Melt", "Frozen", "Shatter", "Overloaded",
-                   "Electro-Charged", "Superconduct", "Crystallize", "Lunar"]
 
 
 def char_name_en(aid):
@@ -2830,360 +2796,6 @@ def char_name_en(aid):
     if n:
         return n
     return ((_store["hk"] or {}).get(k) or {}).get("name") or ""
-
-
-def _norm_key(name):
-    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
-
-
-def _sentences(t):
-    t = re.sub(r"\s+", " ", t or "")
-    return [s.strip() for s in re.split(r"(?<=[.!?])\s+|·", t) if s.strip()]
-
-
-def parse_buffs(text, src):
-    out = []
-    for s in _sentences(text):
-        if not re.search(r"increase|gain|bonus", s, re.I):
-            continue
-        for key, pat in _STAT_PATTERNS:
-            m = (re.search(rf"(?:{pat})[^.%]{{0,40}}?(?:increase[sd]?|boosted|raised)\s+by\s+{_NUM}", s, re.I)
-                 or re.search(rf"increase[sd]?[^.%]{{0,60}}?(?:{pat})[^.%]{{0,20}}?\bby\s+{_NUM}", s, re.I))
-            if m:
-                val, pct = float(m.group(1)), m.group(2) == "%"
-                if val >= (2 if pct else 10):
-                    txt = s if len(s) <= 150 else s[:150].rsplit(" ", 1)[0] + "…"
-                    out.append({"src": src, "stat": key, "val": val, "pct": pct, "text": txt})
-                break
-    return out
-
-
-def parse_kit(talents, consts, cons):
-    kit = {"scale_kit": {"HP": 0, "ATK": 0, "DEF": 0, "EM": 0}, "reactions": set(), "buffs": [],
-           "dendro": False, "cryo": False}
-    default_atk = 0
-    alltext = []
-    for k in ("combat1", "combat2", "combat3", "passive1", "passive2", "passive3"):
-        t = (talents or {}).get(k) or {}
-        alltext.append(t.get("description") or "")
-        if k in ("combat2", "combat3"):
-            for lab in (t.get("attributes") or {}).get("labels") or []:
-                name = lab.split("|")[0]
-                if re.search(r"Max HP", lab):
-                    kit["scale_kit"]["HP"] += 1
-                elif re.search(r"Elemental Mastery", lab):
-                    kit["scale_kit"]["EM"] += 1
-                elif re.search(r"\bDEF\b", lab):
-                    kit["scale_kit"]["DEF"] += 1
-                elif re.search(r"\bATK\b", lab):
-                    kit["scale_kit"]["ATK"] += 1
-                elif re.search(r"DMG", name) and "Bonus" not in name and "Increase" not in name:
-                    default_atk += 1
-        if k.startswith("passive"):
-            kit["buffs"] += parse_buffs(t.get("description"), t.get("name") or k)
-    if not any(kit["scale_kit"].values()):
-        kit["scale_kit"]["ATK"] = max(default_atk, 1)
-    for i in range(1, min(cons, 6) + 1):
-        c = (consts or {}).get(f"c{i}") or {}
-        txt = c.get("effect") or c.get("description") or ""
-        alltext.append(txt)
-        kit["buffs"] += parse_buffs(txt, f"C{i} {c.get('name') or ''}".strip())
-    blob = " ".join(alltext)
-    for w in _REACTION_WORDS:
-        if re.search(rf"\b{w}", blob):
-            kit["reactions"].add(w)
-    kit["dendro"] = bool(re.search(r"Dendro|Quicken|Aggravate|Spread|Bloom|Burgeon|Burning", blob))
-    kit["cryo"] = bool(re.search(r"Frozen|Shatter|Superconduct|Melt", blob))
-    return kit
-
-
-async def _gdb_keys():
-    if time.time() - _GDB_KEYS["t"] < 21600 and _GDB_KEYS["keys"]:
-        return _GDB_KEYS["keys"]
-    try:
-        async with httpx.AsyncClient(timeout=10, headers={"User-Agent": USER_AGENT}) as c:
-            r = await c.get("https://api.github.com/repos/theBowja/genshin-db/contents/src/data/English/characters")
-            r.raise_for_status()
-            _GDB_KEYS["keys"] = [x["name"][:-5] for x in r.json() if x["name"].endswith(".json")]
-            _GDB_KEYS["t"] = time.time()
-    except Exception:
-        log.warning("genshin-db key list failed")
-    return _GDB_KEYS["keys"]
-
-
-async def fetch_kit(name_en, cons):
-    """مهارات الشخصية من genshin-db. يرجع None إذا ما لقاها (شخصية جديدة/اسم مختلف)"""
-    key = _norm_key(name_en)
-    if not key:
-        return None
-    ck = (key, cons)
-    hit = _KIT_CACHE.get(ck)
-    if hit and time.time() - hit[0] < (21600 if hit[1] else 300):
-        return hit[1]
-    kit = None
-    try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True,
-                                     headers={"User-Agent": USER_AGENT}) as c:
-            cand = [key]
-            for k2 in await _gdb_keys():
-                if k2 != key and (k2 in key or key in k2):
-                    cand.append(k2)
-            import difflib
-            cand += [k for k in difflib.get_close_matches(key, await _gdb_keys(), n=1, cutoff=0.8) if k not in cand]
-            for k in cand[:3]:
-                rt = await c.get(f"{_GDB}talents/{k}.json")
-                if rt.status_code != 200:
-                    continue
-                rc = await c.get(f"{_GDB}constellations/{k}.json")
-                kit = parse_kit(rt.json(), rc.json() if rc.status_code == 200 else {}, cons)
-                break
-    except Exception:
-        log.warning("fetch_kit failed for %s", name_en, exc_info=True)
-    _KIT_CACHE[ck] = (time.time(), kit)
-    return kit
-
-
-def rating_grade_piece(cv):
-    return "S" if cv >= 35 else "A" if cv >= 25 else "B" if cv >= 15 else "C"
-
-
-def rating_grade_total(t):
-    return "S" if t >= 220 else "A" if t >= 180 else "B" if t >= 140 else "C"
-
-
-def _build_votes(avatar):
-    weapon, arts = split_equipment(avatar)
-    votes = {"HP": 0.0, "ATK": 0.0, "DEF": 0.0, "EM": 0.0}
-    for a in arts:
-        flat = a.get("flat") or {}
-        et = flat.get("equipType")
-        k = _PCT_TO_SCALE.get((flat.get("reliquaryMainstat") or {}).get("mainPropId", ""))
-        if k:
-            votes[k] += 3.0 if et == "EQUIP_SHOES" else 1.0
-        for s in flat.get("reliquarySubstats") or []:
-            k = _PCT_TO_SCALE.get(s.get("appendPropId", ""))
-            if k:
-                votes[k] += 0.3
-    if weapon:
-        for st in ((weapon.get("flat") or {}).get("weaponStats") or [])[1:2]:
-            k = _PCT_TO_SCALE.get(st.get("appendPropId", ""))
-            if k:
-                votes[k] += 1.5
-    return votes
-
-
-def detect_scaling(avatar, kit=None):
-    """الستات الأساسي: من مهارات الشخصية (إذا متوفرة) + البيلد نفسه"""
-    votes = _build_votes(avatar)
-    if kit:
-        for k, n in kit["scale_kit"].items():
-            votes[k] += 2.0 * n
-    best = max(votes, key=votes.get)
-    return best if votes[best] > 0 else "ATK"
-
-
-# ---------------- تقييم القطع (Artifact Rating): بدون أسئلة ----------------
-_MAXROLL = {
-    "FIGHT_PROP_CRITICAL": 3.89, "FIGHT_PROP_CRITICAL_HURT": 7.77,
-    "FIGHT_PROP_ATTACK_PERCENT": 5.83, "FIGHT_PROP_HP_PERCENT": 5.83,
-    "FIGHT_PROP_DEFENSE_PERCENT": 7.29, "FIGHT_PROP_ELEMENT_MASTERY": 23.31,
-    "FIGHT_PROP_CHARGE_EFFICIENCY": 6.48, "FIGHT_PROP_ATTACK": 19.45,
-    "FIGHT_PROP_HP": 298.75, "FIGHT_PROP_DEFENSE": 23.15,
-}
-_FLAT_PROPS = {"FIGHT_PROP_ATTACK", "FIGHT_PROP_HP", "FIGHT_PROP_DEFENSE", "FIGHT_PROP_ELEMENT_MASTERY"}
-_SHORT = {
-    "FIGHT_PROP_CRITICAL": "Crit Rate", "FIGHT_PROP_CRITICAL_HURT": "Crit DMG",
-    "FIGHT_PROP_ATTACK_PERCENT": "ATK%", "FIGHT_PROP_HP_PERCENT": "HP%",
-    "FIGHT_PROP_DEFENSE_PERCENT": "DEF%", "FIGHT_PROP_ELEMENT_MASTERY": "EM",
-    "FIGHT_PROP_CHARGE_EFFICIENCY": "ER", "FIGHT_PROP_ATTACK": "ATK",
-    "FIGHT_PROP_HP": "HP", "FIGHT_PROP_DEFENSE": "DEF", "FIGHT_PROP_HEAL_ADD": "Healing",
-    "FIGHT_PROP_PHYSICAL_ADD_HURT": "Physical DMG", "FIGHT_PROP_FIRE_ADD_HURT": "Pyro DMG",
-    "FIGHT_PROP_WATER_ADD_HURT": "Hydro DMG", "FIGHT_PROP_ELEC_ADD_HURT": "Electro DMG",
-    "FIGHT_PROP_ICE_ADD_HURT": "Cryo DMG", "FIGHT_PROP_WIND_ADD_HURT": "Anemo DMG",
-    "FIGHT_PROP_ROCK_ADD_HURT": "Geo DMG", "FIGHT_PROP_GRASS_ADD_HURT": "Dendro DMG",
-}
-_CRIT_CV_UNIT = 7.77  # قيمة رولة كريت كاملة بـCV
-
-
-def _fmt_val(pid, v):
-    return f"{v:,.0f}" if pid in _FLAT_PROPS else f"{v:.1f}%"
-
-
-def _sub_weight(pid, scale):
-    if pid in ("FIGHT_PROP_CRITICAL", "FIGHT_PROP_CRITICAL_HURT"):
-        return 1.0
-    if pid == _SCALE_PROPS[scale][0]:
-        return 1.0
-    if pid == "FIGHT_PROP_CHARGE_EFFICIENCY":
-        return 0.5
-    return 0.0
-
-
-def art_grade(rv):
-    return "S" if rv >= 4.5 else "A" if rv >= 3.2 else "B" if rv >= 1.9 else "C"
-
-
-def art_grade_total(rv):
-    return "S" if rv >= 28.3 else "A" if rv >= 23.2 else "B" if rv >= 18.0 else "C"
-
-
-def rate_artifacts(avatar, element, scale):
-    weapon, arts = split_equipment(avatar)
-    pieces, total_cv, total_rv = [], 0.0, 0.0
-    for a in arts:
-        flat = a.get("flat") or {}
-        et = flat.get("equipType")
-        main = flat.get("reliquaryMainstat") or {}
-        subs, rv = [], 0.0
-        for s in flat.get("reliquarySubstats") or []:
-            pid, v = s.get("appendPropId", ""), s.get("statValue", 0) or 0
-            mr = _MAXROLL.get(pid)
-            rolls = (v / mr) if mr else 0.0
-            w = _sub_weight(pid, scale)
-            rv += rolls * w
-            subs.append({"pid": pid, "val": v, "w": w, "n": max(1, int(rolls + 0.999)) if mr else 1})
-        cv = artifact_cv(a)
-        lv = (a.get("reliquary") or {}).get("level", 1) - 1
-        pieces.append({"slot": _SLOT_EN.get(et, "?"), "et": et, "mainp": main.get("mainPropId", ""),
-                       "mainv": main.get("statValue", 0), "lv": lv, "subs": subs,
-                       "cv": cv, "rv": rv, "grade": art_grade(rv)})
-        total_cv += cv
-        total_rv += rv
-    return {"pieces": pieces, "cv": total_cv, "rv": total_rv, "grade": art_grade_total(total_rv),
-            "scale": scale, "element": element}
-
-
-def art_tips(r, fp):
-    tips = []
-    ps = r["pieces"]
-    if not ps:
-        return tips
-    best = max(ps, key=lambda p: p["rv"])
-    worst = min(ps, key=lambda p: p["rv"])
-    tips.append(("✅", f"أقوى قطعة: {en(best['slot'])} ({en('RV %.1f' % best['rv'])}، {en('CV %.1f' % best['cv'])})."))
-    if worst["grade"] in ("C", "B"):
-        tips.append(("⚠️", f"أضعف قطعة: {en(worst['slot'])} ({en('RV %.1f' % worst['rv'])}). أول قطعة تستاهل تبدلها."))
-    scale = r["scale"]
-    for p in ps:
-        main = p["mainp"]
-        if p["et"] == "EQUIP_SHOES" and main in _PCT_TO_SCALE and _PCT_TO_SCALE[main] != scale:
-            tips.append(("⚠️", f"{en('Sands')}: الستات الرئيسي {en(_SHORT.get(main, main))} "
-                               f"مو متوافق (الشخصية تعتمد على {en(scale)})."))
-        if p["et"] == "EQUIP_RING" and main.endswith("_ADD_HURT"):
-            want = _ELEM_DMG_PROP.get(r["element"] or "")
-            if want and main != want and main != "FIGHT_PROP_PHYSICAL_ADD_HURT":
-                tips.append(("⚠️", f"{en('Goblet')} فيها {en(_SHORT.get(main, main))} "
-                                   f"بس عنصر الشخصية {en(_ELEM_EN.get(r['element'], '?'))}."))
-    low = [f"{en(p['slot'])} (+{p['lv']})" for p in ps if p["lv"] < 20]
-    if low:
-        tips.append(("⚠️", "قطع مو +20 (التقييم أقل من الحقيقة): " + "، ".join(low) + "."))
-    n_sub = sum(len(p["subs"]) for p in ps)
-    wasted = sum(1 for p in ps for s in p["subs"] if s["w"] == 0)
-    if n_sub and wasted >= 6:
-        tips.append(("⚠️", f"{wasted} من {n_sub} سب ستات ما تفيد الشخصية ({en(scale)} / {en('Crit')} / {en('ER')} فقط محسوبة)."))
-    cr, cd = fp.get("20", 0) * 100, fp.get("22", 0) * 100
-    if cr > 0:
-        ratio = cd / cr
-        if cr >= 100:
-            tips.append(("⚠️", f"{en('Crit Rate')} {cr:.1f}% فوق 100%: الزايد مهدور، وجّه الرولات لـ{en('Crit DMG')}."))
-        elif ratio < 1.6:
-            tips.append(("⚠️", f"{en('Crit DMG')} ({cd:.1f}%) قليل مقارنة بـ{en('Crit Rate')} ({cr:.1f}%)."))
-        elif ratio > 2.6:
-            tips.append(("⚠️", f"{en('Crit Rate')} ({cr:.1f}%) قليل مقارنة بـ{en('Crit DMG')} ({cd:.1f}%)."))
-        else:
-            tips.append(("✅", f"توازن الكريت ممتاز ({en('1 : %.2f' % ratio)})."))
-    return tips[:9]
-
-
-def render_art_rating(r, name_latin, level, cons):
-    """بطاقة تقييم القطع: شارة درجة + CV + سب ستات (المفيد بالذهبي) + عدد الرولات"""
-    from PIL import Image, ImageDraw
-
-    W = 1100
-    ROW, TOP = 178, 190
-    H = TOP + ROW * 5 + 190
-    GOLD, WHITE, LILAC = (255, 214, 120), (245, 242, 255), (190, 180, 235)
-    GCOL = {"S": (255, 200, 80), "A": (175, 135, 255), "B": (90, 165, 255), "C": (150, 150, 170)}
-    im = Image.new("RGB", (W, H))
-    dd = ImageDraw.Draw(im)
-    for y in range(H):
-        t = y / H
-        dd.line([(0, y), (W, y)], fill=(int(44 - 16 * t), int(34 - 12 * t), int(92 - 40 * t)))
-    d = ImageDraw.Draw(im, "RGBA")
-    d.text((50, 40), "Artifact Rating", font=_gfont(56, "bold"), fill=WHITE)
-    sub = [s for s in (name_latin, f"Lv. {level}", f"C{cons}", _ELEM_EN.get(r["element"] or "", ""),
-                       f"Scales with {r['scale']}") if s]
-    d.text((50, 112), "  •  ".join(sub), font=_gfont(30, "semi"), fill=LILAC)
-    d.text((50, 150), "RV = useful rolls (Crit, main scaling stat, ER x0.5)", font=_gfont(24, "semi"), fill=(190, 180, 235, 200))
-    y = TOP
-    for p in r["pieces"]:
-        g = p["grade"]
-        c = GCOL[g]
-        d.rounded_rectangle((40, y, W - 40, y + ROW - 10), radius=22, fill=(255, 255, 255, 26),
-                            outline=(255, 255, 255, 40), width=2)
-        d.ellipse((62, y + 28, 168, y + 134), fill=(*c, 255))
-        d.text((115, y + 82), g, font=_gfont(76, "bold"), fill=(40, 30, 70), anchor="mm")
-        d.text((195, y + 22), p["slot"] + (f"  +{p['lv']}" if p["lv"] < 20 else ""),
-               font=_gfont(34, "bold"), fill=WHITE)
-        d.text((195, y + 66), f"{_SHORT.get(p['mainp'], '?')}  {_fmt_val(p['mainp'], p['mainv'])}",
-               font=_gfont(28, "semi"), fill=LILAC)
-        d.text((195, y + 104), f"CV {p['cv']:.1f}", font=_gfont(30, "bold"), fill=GOLD)
-        d.text((345, y + 104), f"RV {p['rv']:.1f}", font=_gfont(30, "bold"), fill=GOLD)
-        for j, s in enumerate(p["subs"][:4]):
-            cx = 480 + (j % 2) * 290
-            cy = y + 22 + (j // 2) * 66
-            useful = s["w"] >= 1
-            half = 0 < s["w"] < 1
-            fill = (255, 214, 120, 48) if useful else ((190, 180, 235, 40) if half else (255, 255, 255, 22))
-            d.rounded_rectangle((cx, cy, cx + 272, cy + 54), radius=14, fill=fill)
-            col = GOLD if useful else (WHITE if half else (170, 165, 195))
-            d.text((cx + 14, cy + 27), _SHORT.get(s["pid"], "?"), font=_gfont(24, "semi"), fill=LILAC, anchor="lm")
-            d.text((cx + 258, cy + 27), "+" + _fmt_val(s["pid"], s["val"]), font=_gfont(27, "bold"), fill=col, anchor="rm")
-            if s["w"] > 0:
-                d.text((cx + 120, cy + 27), f"x{s['n']}", font=_gfont(22, "semi"), fill=(190, 180, 235, 190), anchor="lm")
-        y += ROW
-    tg = r["grade"]
-    d.rounded_rectangle((40, y + 5, W - 40, y + 165), radius=22, fill=(255, 214, 120, 40),
-                        outline=(255, 214, 120, 140), width=3)
-    d.ellipse((70, y + 25, 190, y + 145), fill=(*GCOL[tg], 255))
-    d.text((130, y + 87), tg, font=_gfont(88, "bold"), fill=(40, 30, 70), anchor="mm")
-    d.text((225, y + 48), "Total", font=_gfont(30, "semi"), fill=LILAC, anchor="lm")
-    d.text((225, y + 100), f"CV {r['cv']:.1f}   •   RV {r['rv']:.1f}", font=_gfont(46, "bold"), fill=GOLD, anchor="lm")
-    return pil_to_jpeg(im)
-
-
-async def rating_flow(q, ctx, parts):
-    """r:{aid}:{uid}::{owner} → تقييم قطع الشخصية مباشرة (بدون أسئلة)"""
-    aid, uid = parts[1], parts[2]
-    chat_id = q.message.chat_id
-    await q.answer("⏳ جاري تقييم القطع...")
-    await load_store()
-    data = await fetch_player(uid)
-    avatar = next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
-    if not avatar:
-        await ctx.bot.send_message(chat_id, "ما لقيت بيانات الشخصية. اكتب حسابي من جديد.")
-        return
-    element = ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
-    if element in (None, "None"):
-        element = None
-    cons = len(avatar.get("talentIdList") or [])
-    kit = await fetch_kit(char_name_en(aid), cons)
-    scale = detect_scaling(avatar, kit)
-    r = rate_artifacts(avatar, element, scale)
-    if not r["pieces"]:
-        await ctx.bot.send_message(chat_id, "ما لقيت قطع على هالشخصية.")
-        return
-    name = char_name(aid)
-    lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
-    img = await asyncio.to_thread(render_art_rating, r, name if name.isascii() else "", lvl, cons)
-    body = "\n\n".join(f"{ic} {t}" for ic, t in art_tips(r, avatar.get("fightPropMap") or {}))
-    await ctx.bot.send_photo(chat_id, photo=img, caption=f"⭐ تقييم قطع {name}")
-    await ctx.bot.send_message(
-        chat_id,
-        f"ملاحظات على قطع {name}:\n\n{body}\n\n"
-        f"طريقة الحساب: {en('RV')} = عدد الرولات المفيدة (الكريت و{en(scale)} والـ{en('ER')} بنصف قيمة). "
-        f"أعتبر الكريت مفيد لكل الشخصيات، فلو شخصيتك ساپورت ما تحتاج كريت تجاهل درجة الكريت.",
-    )
 
 
 # ----------------------------------------------------------------------
@@ -3243,7 +2855,13 @@ def render_build_rating(rows, overall, name_latin, level, cons, element, source_
         col = _BAR_COL[r["status"]]
         d.rounded_rectangle((40, y, W - 40, y + ROW - 10), radius=22, fill=(255, 255, 255, 26),
                             outline=(255, 255, 255, 40), width=2)
-        d.text((70, y + 30), guide_link.STAT_LABEL.get(r["stat"], r["stat"]), font=_gfont(32, "bold"), fill=WHITE, anchor="lm")
+        lab = guide_link.STAT_LABEL.get(r["stat"], r["stat"])
+        lf = _gfont(32, "bold")
+        d.text((70, y + 30), lab, font=lf, fill=WHITE, anchor="lm")
+        if r["buff"] > 0:
+            det = f"{guide_link.fmt(r['stat'], r['panel'])} + {guide_link.fmt(r['stat'], r['buff'])} buff"
+            d.text((70 + d.textlength(lab, font=lf) + 20, y + 32), det, font=_gfont(24, "semi"),
+                   fill=(130, 235, 150), anchor="lm")
         tgt = guide_link.fmt(r["stat"], r["lo"]) + ("+" if not r["hi"] else "")
         if r["hi"]:
             tgt = f"{guide_link.fmt(r['stat'], r['lo'])} - {guide_link.fmt(r['stat'], r['hi'])}"
@@ -3308,8 +2926,20 @@ def _guide_gear_notes(checks):
     return out
 
 
+def _guide_buff_notes(rows):
+    """سطور البفات المحسوبة (عشان تتأكد منها بنفسك)"""
+    out = []
+    for r in rows:
+        for s in r["srcs"]:
+            amt = guide_link.fmt(r["stat"], s["amt"])
+            lab = en(guide_link.STAT_LABEL.get(r["stat"], r["stat"]))
+            tail = " (يتراكم، حسبته مرة وحدة)" if s["stack"] else ""
+            out.append(f"• +{en(amt)} {lab} من {en(s['src'])}{tail}")
+    return out
+
+
 async def guide_rating_flow(q, ctx, parts):
-    """g:{aid}:{uid}::{owner} → تقييم بلد الشخصية على حسب الستات المطلوبة (من ساندوني)"""
+    """g:{aid}:{uid}::{owner} → تقييم بلد الشخصية: ستات البروفايل + البفات مقابل الستات المطلوبة (من ساندوني)"""
     aid, uid = parts[1], parts[2]
     chat_id = q.message.chat_id
     await q.answer("⏳ جاري تقييم البلد...")
@@ -3334,40 +2964,58 @@ async def guide_rating_flow(q, ctx, parts):
         await ctx.bot.send_message(
             chat_id,
             f"ما عندي ستات مطلوبة لـ{name} في بوت ساندوني للحين.\n"
-            "تقدر تستخدم ⭐ تقييم القطع بدالها.",
+            "تأكد إن الشخصية مضافة في ساندوني وفيها ستات مطلوبة.",
         )
         return
     fp = avatar.get("fightPropMap") or {}
-    rows, overall = guide_link.evaluate_stats(fp, targets)
+    cons = len(avatar.get("talentIdList") or [])
+    weapon, arts = split_equipment(avatar)
+    sets = equipped_sets(arts)
+
+    # ---- البفات: مهارات الشخصية + السلاح (حسب الرفاين) + الطقم 4 قطع ----
+    wname = weapon_name(weapon) if weapon else ""
+    aff = list((((weapon or {}).get("weapon") or {}).get("affixMap") or {}).values())
+    refine = (aff[0] + 1) if aff else 1
+    try:
+        found, missing = await asyncio.to_thread(
+            buffs.collect, char_name_en(aid), cons, wname, refine, sets
+        )
+    except Exception:
+        log.exception("buffs collect failed")
+        found, missing = [], ["كل البفات"]
+
+    rows, overall = guide_link.evaluate_stats(fp, targets, found)
     element = ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
     if element in (None, "None"):
         element = None
-    cons = len(avatar.get("talentIdList") or [])
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
     img = await asyncio.to_thread(
         render_build_rating, rows, overall, name if name.isascii() else "", lvl, cons, element,
-        "Compared with target stats from the Sandrone guide",
+        "Profile stats + weapon / set / passive buffs vs guide targets",
     )
     g = guide_link.grade_rows(rows, overall)
     await ctx.bot.send_photo(chat_id, photo=img, caption=f"🎯 تقييم بلد {name}: {g} ({overall:.0f}%)")
 
     notes = _guide_stat_notes(rows)
     if char.get("published"):  # الأسلحة والقطع نستخدمها بس إذا الدليل منشور (مكتمل)
-        weapon, arts = split_equipment(avatar)
         mains = {}
         for a in arts:
             f = a.get("flat") or {}
             if f.get("equipType"):
                 mains[f["equipType"]] = (f.get("reliquaryMainstat") or {}).get("mainPropId", "")
-        checks = guide_link.check_gear(char, weapon_name(weapon) if weapon else "", equipped_sets(arts), mains)
+        checks = guide_link.check_gear(char, wname, sets, mains)
         notes += _guide_gear_notes(checks)
-    body = "\n\n".join(f"{ic} {t}" for ic, t in notes)
-    await ctx.bot.send_message(
-        chat_id,
-        f"ملاحظات على بلد {name}:\n\n{body}\n\n"
-        "الدرجة تعتمد على قرب ستاتك من الأرقام المطلوبة (الكل بنفس الوزن). "
-        "الأسلحة والقطع ملاحظات فقط وما تأثر على الدرجة.",
+    text = f"ملاحظات على بلد {name}:\n\n" + "\n\n".join(f"{ic} {t}" for ic, t in notes)
+    bl = _guide_buff_notes(rows)
+    if bl:
+        text += "\n\n🔼 البفات المحسوبة مع ستات البروفايل:\n" + "\n".join(bl)
+    if missing:
+        text += "\n\n⚠️ ما قدرت أجيب بفات: " + "، ".join(en(m) for m in missing)
+    text += (
+        "\n\nالبفات تفترض إن كل الشروط شغالة (الدايمة والشرطية)، لأن البروفايل ما يحسبها لين تستخدم الشخصية. "
+        "الدرجة تعتمد على قرب ستاتك من المطلوب، والأسلحة والقطع ملاحظات فقط."
     )
+    await ctx.bot.send_message(chat_id, text)
 
 
 async def cmd_syncguide(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3385,7 +3033,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "r": 5, "g": 5, "rtc": 2}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3415,20 +3063,6 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             log.exception("guide rating failed")
             await q.answer("صار خطأ، جرب مرة ثانية.", show_alert=True)
         return
-    if kind == "r":
-        if not rating_allowed(q.from_user.id, getattr(q.message.chat, "type", "")):
-            await q.answer("تقييم القطع مو متاح الحين.", show_alert=True)
-            return
-        try:
-            await rating_flow(q, ctx, parts)
-        except EnkaError as e:
-            await q.answer()
-            await ctx.bot.send_message(q.message.chat_id, e.arabic())
-        except Exception:
-            log.exception("rating failed")
-            await q.answer("صار خطأ، جرب مرة ثانية.", show_alert=True)
-        return
-
     # ---- ربط / إلغاء ----
     if kind in ("bind", "cancel"):
         owner = int(parts[-1])
@@ -3514,16 +3148,13 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         await asyncio.sleep(2)
                 if img:
                     rows_ = []
-                    if rating_allowed(q.from_user.id, getattr(q.message.chat, "type", "")):
+                    if guide_link.enabled() and rating_allowed(
+                        q.from_user.id, getattr(q.message.chat, "type", "")
+                    ):
                         rows_.append([InlineKeyboardButton(
-                            "⭐ تقييم القطع",
-                            callback_data=f"r:{aid}:{uid}::{q.from_user.id}",
+                            "🎯 تقييم البلد",
+                            callback_data=f"g:{aid}:{uid}::{q.from_user.id}",
                         )])
-                        if guide_link.enabled():
-                            rows_.append([InlineKeyboardButton(
-                                "🎯 تقييم البلد",
-                                callback_data=f"g:{aid}:{uid}::{q.from_user.id}",
-                            )])
                     if q.from_user.id in ADMIN_IDS:
                         rows_.append([InlineKeyboardButton(
                             "⚙️ تعديل الشخصية",
@@ -3971,9 +3602,9 @@ def panel_markup(owner):
 
 
 RATING_NOTES = {
-    "off": "⭐ تقييم القطع انطفى ❌\nالزر ما يطلع لأحد.",
-    "test": "⭐ تقييم القطع صار تجريبي 🧪\nالزر يطلع لك أنت بس، وفي الخاص فقط، عشان تختبره.",
-    "on": "⭐ تقييم القطع صار شغال للكل ✅\nالزر يطلع تحت صورة أي بيلد.",
+    "off": "🎯 تقييم البلد انطفى ❌\nالزر ما يطلع لأحد.",
+    "test": "🎯 تقييم البلد صار تجريبي 🧪\nالزر يطلع لك أنت بس، وفي الخاص فقط، عشان تختبره.",
+    "on": "🎯 تقييم البلد صار شغال للكل ✅\nالزر يطلع تحت صورة أي بيلد.",
 }
 
 
@@ -3989,7 +3620,7 @@ async def cycle_rating(bot, message, owner):
 
 
 async def cmd_rating(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/rating = تبديل وضع تقييم القطع (للأدمن)"""
+    """/rating = تبديل وضع تقييم البلد (للأدمن)"""
     if not _is_admin(upd):
         return
     nxt = RATING_MODES[(RATING_MODES.index(rating_mode()) + 1) % len(RATING_MODES)]
