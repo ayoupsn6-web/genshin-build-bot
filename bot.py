@@ -2938,13 +2938,54 @@ def _guide_buff_notes(rows):
     return out
 
 
+class RatingStageError(Exception):
+    """مرحلة من تقييم البلد وقفت/تأخرت (نعرف أي مرحلة بالضبط)"""
+
+    def __init__(self, stage):
+        super().__init__(stage)
+        self.stage = stage
+
+
+async def _stage(name, coro, timeout):
+    t0 = time.time()
+    try:
+        res = await asyncio.wait_for(coro, timeout)
+        log.info("rating stage %s ok in %.1fs", name, time.time() - t0)
+        return res
+    except asyncio.TimeoutError:
+        log.error("rating stage %s TIMED OUT after %ss", name, timeout)
+        raise RatingStageError(name)
+
+
+_CONV_STAT_FP = {"HP": ("2000", 1), "ATK": ("2001", 1), "DEF": ("2002", 1), "EM": ("28", 1), "ER": ("23", 0.01)}
+
+
+def _inject_into_fp(fp, items):
+    """احتياط: إذا guide_link ما حسب البف المسطّح، نضيفه على الستات نفسها"""
+    fp2 = dict(fp)
+    for b in items:
+        k = _CONV_STAT_FP.get(b["stat"])
+        if k:
+            fp2[k[0]] = fp2.get(k[0], 0) + b["val"] * k[1]
+    return fp2
+
+
 async def guide_rating_flow(q, ctx, parts):
     """g:{aid}:{uid}::{owner} → تقييم بلد الشخصية: ستات البروفايل + البفات مقابل الستات المطلوبة (من ساندوني)"""
     aid, uid = parts[1], parts[2]
     chat_id = q.message.chat_id
     await q.answer("⏳ جاري تقييم البلد...")
-    await load_store()
-    ok, msg = await guide_ensure()
+    # تحديث المخزن ممكن يتأخر (يقفله التحديث الدوري)، فنكمل بالقديم إذا موجود
+    try:
+        await _stage("load_store", load_store(), 25)
+    except RatingStageError:
+        if _store["chars"] is None:
+            raise
+    # ساندوني: إذا تأخر نكمل على النسخة المحفوظة
+    try:
+        ok, msg = await _stage("guide_ensure", guide_ensure(), 30)
+    except RatingStageError:
+        ok, msg = False, "guide refresh timeout"
     snap = guide_link.snapshot_info()
     if not snap["count"]:
         log.warning("guide link unavailable: %s", msg)
@@ -2952,7 +2993,7 @@ async def guide_rating_flow(q, ctx, parts):
         return
     if not ok:
         log.warning("guide refresh failed, using cached copy: %s", msg)
-    data = await fetch_player(uid)
+    data = await _stage("enka", fetch_player(uid), 30)
     avatar = next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
     if not avatar:
         await ctx.bot.send_message(chat_id, "ما لقيت بيانات الشخصية. اكتب حسابي من جديد.")
@@ -2977,21 +3018,46 @@ async def guide_rating_flow(q, ctx, parts):
     aff = list((((weapon or {}).get("weapon") or {}).get("affixMap") or {}).values())
     refine = (aff[0] + 1) if aff else 1
     try:
-        found, missing = await asyncio.to_thread(
-            buffs.collect, char_name_en(aid), cons, wname, refine, sets
+        # fp مهم: فيه ستات الشخصية الفعلية عشان تنحسب البفات التحويلية (HP→ATK، EM→ATK ...)
+        found, missing = await _stage(
+            "buffs",
+            asyncio.to_thread(buffs.collect, char_name_en(aid), cons, wname, refine, sets, fp),
+            50,
         )
+    except RatingStageError:
+        log.error("buffs stage timed out; continuing without buffs")
+        found, missing = [], ["كل البفات (تأخر السحب من genshin-db)"]
     except Exception:
         log.exception("buffs collect failed")
         found, missing = [], ["كل البفات"]
 
     rows, overall = guide_link.evaluate_stats(fp, targets, found)
+    # تأكد إن guide_link فعلا حسب بفات التحويل (مسطّحة)، وإلا نضيفها على الستات مباشرة
+    conv_items = [b for b in found if "\u2192" in str(b.get("src", ""))]
+    applied = {sx.get("src") for r in rows for sx in (r.get("srcs") or [])}
+    unapplied = [b for b in conv_items if b["src"] not in applied]
+    manual_notes = []
+    if unapplied:
+        log.warning("guide_link ignored %s conversion buffs, injecting into fp", len(unapplied))
+        fp_adj = _inject_into_fp(fp, unapplied)
+        rest = [b for b in found if b not in unapplied]
+        rows, overall = guide_link.evaluate_stats(fp_adj, targets, rest)
+        for b in unapplied:
+            lab = en({"HP": "HP", "ATK": "ATK", "DEF": "DEF", "EM": "Elemental Mastery",
+                      "ER": "Energy Recharge"}.get(b["stat"], b["stat"]))
+            val = f"{b['val']:g}"
+            manual_notes.append(f"• +{en(val)} {lab} من {en(b['src'])} ({en(b.get('text', ''))})")
     element = ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
     if element in (None, "None"):
         element = None
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
-    img = await asyncio.to_thread(
-        render_build_rating, rows, overall, name if name.isascii() else "", lvl, cons, element,
-        "Profile stats + weapon / set / passive buffs vs guide targets",
+    img = await _stage(
+        "render",
+        asyncio.to_thread(
+            render_build_rating, rows, overall, name if name.isascii() else "", lvl, cons, element,
+            "Profile stats + weapon / set / passive buffs + conversions vs guide targets",
+        ),
+        45,
     )
     g = guide_link.grade_rows(rows, overall)
     await ctx.bot.send_photo(chat_id, photo=img, caption=f"🎯 تقييم بلد {name}: {g} ({overall:.0f}%)")
@@ -3006,7 +3072,7 @@ async def guide_rating_flow(q, ctx, parts):
         checks = guide_link.check_gear(char, wname, sets, mains)
         notes += _guide_gear_notes(checks)
     text = f"ملاحظات على بلد {name}:\n\n" + "\n\n".join(f"{ic} {t}" for ic, t in notes)
-    bl = _guide_buff_notes(rows)
+    bl = _guide_buff_notes(rows) + manual_notes
     if bl:
         text += "\n\n🔼 البفات المحسوبة مع ستات البروفايل:\n" + "\n".join(bl)
     if missing:
@@ -3054,14 +3120,33 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not (guide_link.enabled() and rating_allowed(q.from_user.id, getattr(q.message.chat, "type", ""))):
             await q.answer("تقييم البلد مو متاح الحين.", show_alert=True)
             return
+        cid = q.message.chat_id
+        wait = None
         try:
-            await guide_rating_flow(q, ctx, parts)
-        except EnkaError as e:
-            await q.answer()
-            await ctx.bot.send_message(q.message.chat_id, e.arabic())
+            wait = await ctx.bot.send_message(cid, "⏳ جاري تقييم البلد... (أقصى انتظار دقيقتين)")
         except Exception:
+            pass
+        try:
+            await asyncio.wait_for(guide_rating_flow(q, ctx, parts), 120)
+        except asyncio.TimeoutError:
+            log.error("guide rating: overall timeout")
+            await ctx.bot.send_message(cid, "التقييم تأخر أكثر من اللازم وانلغى. جرب مرة ثانية بعد شوي.")
+        except RatingStageError as e:
+            names = {"load_store": "تحميل بيانات الأسماء", "guide_ensure": "بيانات ساندوني", "enka": "Enka",
+                     "buffs": "سحب البفات", "render": "رسم الصورة"}
+            await ctx.bot.send_message(cid, f"وقف التقييم عند مرحلة: {names.get(e.stage, e.stage)}. جرب بعد شوي.")
+        except EnkaError as e:
+            await ctx.bot.send_message(cid, e.arabic())
+        except Exception:
+            # ملاحظة: q.answer انستدعت من قبل داخل الدالة، فما نعيدها (كانت تفشل بصمت وما توصل رسالة)
             log.exception("guide rating failed")
-            await q.answer("صار خطأ، جرب مرة ثانية.", show_alert=True)
+            await ctx.bot.send_message(cid, "صار خطأ في تقييم البلد، جرب مرة ثانية.")
+        finally:
+            if wait:
+                try:
+                    await wait.delete()
+                except Exception:
+                    pass
         return
     # ---- ربط / إلغاء ----
     if kind in ("bind", "cancel"):

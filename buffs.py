@@ -8,9 +8,12 @@
 المصدر: genshin-db (نفس المصدر اللي يستخدمه البوت للمهارات).
 ما فيه مكتبات خارجية (urllib فقط). الدوال المتزامنة تتنادى من asyncio.to_thread.
 """
+import concurrent.futures
+import difflib
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 
 GDB = "https://raw.githubusercontent.com/theBowja/genshin-db/main/src/data/English/"
@@ -29,7 +32,7 @@ def norm_key(s):
 # ----------------------------------------------------------------------
 # السحب (مع كاش)
 # ----------------------------------------------------------------------
-def _get(url, timeout=12):
+def _get(url, timeout=8):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
@@ -61,14 +64,15 @@ def fetch(kind, name):
     while cands:
         k = cands.pop(0)
         try:
-            data = _get(f"{GDB}{kind}/{k}.json")
+            data = _get(f"{GDB}{kind}/{k}.json", timeout=8)
             break
-        except Exception:
-            if not tried_list:  # اسم الملف مختلف شوي: نجرب أقرب اسم
+        except urllib.error.HTTPError as e:
+            # اسم الملف مختلف شوي (404): نجرب أقرب اسم. أي خطأ ثاني (403 ريت ليمت...) نوقف
+            if e.code == 404 and not tried_list:
                 tried_list = True
-                import difflib
-
                 cands += difflib.get_close_matches(key, _keys(kind), n=1, cutoff=0.85)
+        except Exception:
+            break  # الشبكة بطيئة/واقفة: لا نكرر ونعطّل المستخدم
     _cache[(kind, key)] = (time.time(), data)
     return data
 
@@ -160,6 +164,172 @@ def fill(effect, params):
 
 
 # ----------------------------------------------------------------------
+# البفات التحويلية: ستات تتحول لستات ثانية (HP→ATK للهوما، EM→ATK، DEF→ATK ...)
+# هذي ما نقدر نحسبها من النص لوحده، لازم ستات البروفايل الفعلية، فنخزنها كنسبة
+# ونحلها في resolve() بعد ما نعرف الستات.
+# ----------------------------------------------------------------------
+_V = r"(?P<v>\d+(?:\.\d+)?)\s*%"
+_OWN = r"(?:(?:the\s+)?(?:wielder|equipping character|character|their|his|her|its|your)(?:['\u2019]s)?\s+)?(?:total\s+)?"
+_SRC = r"(?P<base>base\s+)?(?P<src>max\s*hp|elemental\s*mastery|energy\s*recharge|hp|atk|attack|def(?:ense)?)\b"
+_TGT = r"(?P<tgt>atk|attack|max\s*hp|hp|def(?:ense)?|elemental\s*mastery)\b"
+_TGTX = r"(?P<tgt>atk|attack|max\s*hp|hp|def(?:ense)?|elemental\s*mastery|energy\s*recharge)\b"
+_PRE = r"(?:\w+['\u2019]s\s+)?"
+_C = re.I
+_CONV_PATTERNS = [
+    # gains 52% of their Elemental Mastery as bonus ATK
+    re.compile(rf"{_V}\s+of\s+{_OWN}{_SRC}\s+(?:converted\s+)?(?:as|to|into)\s+(?:an?\s+)?(?:bonus\s+|extra\s+)?{_TGT}", _C),
+    # ATK Bonus based on 0.8% of the wielder's Max HP
+    re.compile(rf"{_TGT}\s+bonus\s+based\s+on\s+{_V}\s+of\s+{_OWN}{_SRC}", _C),
+    # ATK is increased by 20% of Max HP / by an amount equal to ...
+    re.compile(rf"{_TGT}\s+(?:is\s+|are\s+|will\s+be\s+)?{_UP}\s+(?:by\s+)?(?:an\s+amount\s+equal\s+to\s+)?{_V}\s+of\s+{_OWN}{_SRC}", _C),
+    # Increases ATK by 57.6% of DEF
+    re.compile(rf"{_UP}\s+{_PRE}{_TGT}\s+by\s+(?:an\s+amount\s+equal\s+to\s+)?{_V}\s+of\s+{_OWN}{_SRC}", _C),
+]
+_PER_POINT = re.compile(
+    rf"{_UP}\s+{_PRE}{_TGTX}\s+by\s+(?P<v>\d+(?:\.\d+)?)\s*%\s+for\s+(?:every|each)\s+point\s+of\s+{_OWN}{_SRC}", _C
+)
+_ADDITIONAL = re.compile(rf"(?:additional|further|extra)\s+{_V}\s+of\s+{_OWN}{_SRC}", _C)
+_THRESH = re.compile(r"(?:over|above|beyond|exceeding)\s+(\d+(?:\.\d+)?)", _C)
+_CAP_BASE = re.compile(r"(?:max(?:imum)?|up to)\s*(?:of\s+)?(\d+(?:\.\d+)?)\s*%\s+of\s+(?:\w+\s+)?base\s+atk", _C)
+_CAP_ABS = re.compile(r"(?:up to|max(?:imum)?(?:\s+of)?)\s+(\d+(?:\.\d+)?)\b(?!\s*(?:%|stack|time|s\b|\d))", _C)
+_CAP_PCT = re.compile(r"(?:up to|max(?:imum)?(?:\s+of)?)\s+(\d+(?:\.\d+)?)\s*%(?!\s+of)", _C)
+_TEAM_CUT = re.compile(r",?\s*(?:with\s+|while\s+)?(?:the\s+)?(?:nearby\s+)?party members", _C)
+
+_STAT_NAME = {"maxhp": "HP", "hp": "HP", "atk": "ATK", "attack": "ATK", "def": "DEF", "defense": "DEF",
+              "elementalmastery": "EM", "energyrecharge": "ER"}
+
+
+def _stat_of(txt):
+    return _STAT_NAME.get(re.sub(r"\s+", "", (txt or "").lower()))
+
+
+def _conv_item(src_name, kind, tgt, frm, ratio, base, s, **kw):
+    d = {"src": src_name, "kind": kind, "stat": tgt, "conv": True, "from": frm, "ratio": ratio,
+         "base": bool(base), "per_point": False, "threshold": 0.0, "cap": None, "cap_base": None,
+         "val": 0, "pct": False, "stack": False, "text": s[:140]}
+    d.update(kw)
+    return d
+
+
+def extract_conv(text, src_name, kind):
+    """يطلع البفات التحويلية من نص (سلاح/طقم/بسيف/كونستليشن)"""
+    out = []
+    last_tgt = None
+    for s in sentences(text):
+        s = _TEAM_CUT.split(s)[0]
+        if _TEAM_EXCL.search(s):
+            continue
+        cb = _CAP_BASE.search(s)
+        ca = _CAP_ABS.search(s)
+        kw = {"cap_base": float(cb.group(1)) / 100 if cb else None,
+              "cap": float(ca.group(1)) if (ca and not cb) else None}
+        found = False
+        m = _PER_POINT.search(s)
+        if m:
+            tgt, frm = _stat_of(m.group("tgt")), _stat_of(m.group("src"))
+            if tgt and frm and tgt != frm:
+                th = _THRESH.search(s)
+                cp = _CAP_PCT.search(clean(text))  # الحد الأقصى غالبا بجملة لوحدها
+                if cp:
+                    kw["cap"] = float(cp.group(1))
+                out.append(_conv_item(src_name, kind, tgt, frm, float(m.group("v")), m.group("base"), s,
+                                      per_point=True, threshold=float(th.group(1)) if th else 0.0, **kw))
+                last_tgt, found = tgt, True
+        if not found:
+            for p in _CONV_PATTERNS:
+                m = p.search(s)
+                if not m:
+                    continue
+                tgt, frm = _stat_of(m.group("tgt")), _stat_of(m.group("src"))
+                if not tgt or not frm or tgt == frm or tgt == "ER":
+                    continue
+                out.append(_conv_item(src_name, kind, tgt, frm, float(m.group("v")) / 100, m.group("base"), s, **kw))
+                last_tgt, found = tgt, True
+                break
+        if not found and last_tgt:
+            m = _ADDITIONAL.search(s)
+            if m:
+                frm = _stat_of(m.group("src"))
+                if frm and frm != last_tgt:
+                    out.append(_conv_item(src_name, kind, last_tgt, frm, float(m.group("v")) / 100,
+                                          m.group("base"), s, **kw))
+    return out
+
+
+def label_convs(t, src_name, kind, level=10):
+    """تحويلات المهارات (مثل هوتاو: HP→ATK) تجي أرقامها في attributes مو في الوصف"""
+    attrs = t.get("attributes") or {}
+    labels, params = attrs.get("labels") or [], attrs.get("parameters") or {}
+    desc = clean(t.get("description") or "")
+    out = []
+    for lab in labels:
+        head = lab.split("|")[0]
+        m = re.search(r"\{param(\d+):([^}]*)\}", lab)
+        if not m or not re.search(r"conver|ratio|bonus", head, re.I) or re.search(r"dmg|damage|heal|cd|cost|duration", head, re.I):
+            continue
+        tm = re.search(_TGT, head, re.I)
+        if not tm:
+            continue
+        tgt = _stat_of(tm.group("tgt"))
+        sm = re.search(rf"{_SRC}\s*(?:to|->|→)\s*{_TGT}", head, re.I)
+        frm = _stat_of(sm.group("src")) if sm else None
+        if sm:
+            tgt = _stat_of(sm.group("tgt"))
+        if not frm:
+            dm = re.search(rf"(?:based on|from|according to)\s+(?:the\s+)?(?:\w+['\u2019]s\s+)?{_SRC}", desc, re.I)
+            frm = _stat_of(dm.group("src")) if dm else None
+        arr = params.get(f"param{m.group(1)}") or []
+        if not (tgt and frm and tgt != frm and arr and "P" in m.group(2)):
+            continue
+        v = arr[min(max(int(level), 1), len(arr)) - 1]
+        if isinstance(v, (int, float)) and 0 < v <= 5:
+            out.append(_conv_item(src_name, kind, tgt, frm, float(v), False, head))
+    return out
+
+
+_DIRECT_BASE = {"HP": "1", "ATK": "4", "DEF": "7"}
+
+
+def resolve(fp, found):
+    """
+    يحوّل البفات التحويلية لأرقام فعلية حسب ستات البروفايل.
+    يرجع (قائمة بدون التحويلات + بفات مسطّحة محسوبة).
+    المصدر = ستات البروفايل + البفات المباشرة لنفس الستات (مثل +20% HP من الهوما قبل ما تتحول).
+    """
+    fp = fp or {}
+    tot = {"HP": fp.get("2000", 0), "ATK": fp.get("2001", 0), "DEF": fp.get("2002", 0),
+           "EM": fp.get("28", 0), "ER": fp.get("23", 0) * 100}
+    base = {k: fp.get(v, 0) for k, v in _DIRECT_BASE.items()}
+    plain = [b for b in found if not b.get("conv")]
+    convs = [b for b in found if b.get("conv")]
+    for b in plain:  # البفات المباشرة تدخل في المصدر
+        st = b["stat"]
+        if st in tot:
+            tot[st] += (b["val"] / 100 * base.get(st, 0)) if (b["pct"] and st in base) else (b["val"] if st != "ER" or b["pct"] else 0)
+    out = list(plain)
+    # التحويلات اللي مصدرها ستات مو ناتج تحويل نحسبها أول، وبعدين الباقي
+    convs.sort(key=lambda c: c["from"] in {x["stat"] for x in convs})
+    for c in convs:
+        frm = c["from"]
+        sv = base.get(frm, 0) if c["base"] and frm in base else tot.get(frm, 0)
+        if c["per_point"]:
+            amt, pct = c["ratio"] * max(sv - c["threshold"], 0), True  # نقاط مئوية (مثل ER)
+        else:
+            amt, pct = c["ratio"] * sv, False
+        if c["cap_base"] is not None:
+            amt = min(amt, c["cap_base"] * base.get("ATK", 0))
+        if c["cap"] is not None and c["per_point"]:
+            amt = min(amt, c["cap"])
+        if amt <= 0:
+            continue
+        tot[c["stat"]] = tot.get(c["stat"], 0) + amt
+        out.append({"src": f'{c["src"]} ({frm}→{c["stat"]})', "kind": c["kind"], "stat": c["stat"],
+                    "val": round(amt, 1), "pct": pct, "stack": False, "conv": False,
+                    "text": f'{c["ratio"] * (1 if c["per_point"] else 100):g}% of {frm} = {sv:.0f}'})
+    return out
+
+
+# ----------------------------------------------------------------------
 # تجميع كل بفات الشخصية
 # ----------------------------------------------------------------------
 def weapon_buffs(name, refine):
@@ -167,7 +337,8 @@ def weapon_buffs(name, refine):
     if not d:
         return None
     params = d.get(f"r{max(1, min(int(refine or 1), 5))}") or d.get("r1") or []
-    return extract(fill(d.get("effect") or "", params), name, "weapon")
+    txt = fill(d.get("effect") or "", params)
+    return extract(txt, name, "weapon") + extract_conv(txt, name, "weapon")
 
 
 def artifact_buffs(set_name):
@@ -179,10 +350,11 @@ def artifact_buffs(set_name):
     for k, v in d.items():
         if re.fullmatch(r"(?:effect)?4pc", k, re.I) and isinstance(v, str):
             txt = v
-    return extract(txt, f"{set_name} (4pc)", "artifact")
+    nm = f"{set_name} (4pc)"
+    return extract(txt, nm, "artifact") + extract_conv(txt, nm, "artifact")
 
 
-def kit_buffs(char_name_en, cons):
+def kit_buffs(char_name_en, cons, talent_level=10):
     key = norm_key(char_name_en)
     if not key:
         return None
@@ -192,33 +364,51 @@ def kit_buffs(char_name_en, cons):
     out = []
     for k in ("passive1", "passive2", "passive3"):
         t = talents.get(k) or {}
-        out += extract(t.get("description") or "", t.get("name") or k, "passive")
+        nm, d = t.get("name") or k, t.get("description") or ""
+        out += extract(d, nm, "passive") + extract_conv(d, nm, "passive")
+    for k in ("combat2", "combat3"):  # السكل والبرست (فيها تحويلات مثل هوتاو)
+        t = talents.get(k) or {}
+        nm = t.get("name") or k
+        out += extract_conv(t.get("description") or "", nm, "talent") + label_convs(t, nm, "talent", talent_level)
     consts = fetch("constellations", char_name_en) or {}
     for i in range(1, min(int(cons or 0), 6) + 1):
         c = consts.get(f"c{i}") or {}
-        out += extract(c.get("effect") or c.get("description") or "", f"C{i} {c.get('name') or ''}".strip(), "const")
+        nm = f"C{i} {c.get('name') or ''}".strip()
+        d = c.get("effect") or c.get("description") or ""
+        out += extract(d, nm, "const") + extract_conv(d, nm, "const")
     return out
 
 
-def collect(char_name_en, cons, weapon_name, refine, set_counts):
-    """يرجع (قائمة البفات, قائمة بأشياء ما قدرنا نجيبها)"""
-    buffs, missing = [], []
-    r = kit_buffs(char_name_en, cons)
-    if r is None:
-        missing.append("مهارات الشخصية")
-    else:
-        buffs += r
+def collect_raw(char_name_en, cons, weapon_name, refine, set_counts, talent_level=10):
+    """يسحب كل المصادر بالتوازي (بدل واحد واحد). يرجع (بفات خام فيها التحويلات, ناقص)"""
+    jobs = [("مهارات الشخصية", kit_buffs, (char_name_en, cons, talent_level))]
     if weapon_name:
-        r = weapon_buffs(weapon_name, refine)
-        if r is None:
-            missing.append(f"السلاح {weapon_name}")
-        else:
-            buffs += r
+        jobs.append((f"السلاح {weapon_name}", weapon_buffs, (weapon_name, refine)))
     for sname, cnt in (set_counts or {}).items():
         if cnt >= 4:
-            r = artifact_buffs(sname)
+            jobs.append((f"طقم {sname}", artifact_buffs, (sname,)))
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+    try:
+        futs = [(label, ex.submit(fn, *args)) for label, fn, args in jobs]
+        buffs, missing = [], []
+        deadline = time.time() + 35
+        for label, f in futs:
+            try:
+                r = f.result(timeout=max(deadline - time.time(), 0.1))
+            except Exception:
+                r = None
             if r is None:
-                missing.append(f"طقم {sname}")
+                missing.append(label)
             else:
                 buffs += r
-    return buffs, missing
+        return buffs, missing
+    finally:
+        ex.shutdown(wait=False)
+
+
+def collect(char_name_en, cons, weapon_name, refine, set_counts, fp=None, talent_level=10):
+    """يرجع (قائمة البفات النهائية, قائمة بأشياء ما قدرنا نجيبها). مع fp تنحسب التحويلات."""
+    raw, missing = collect_raw(char_name_en, cons, weapon_name, refine, set_counts, talent_level)
+    if fp is None:
+        return [b for b in raw if not b.get("conv")], missing
+    return resolve(fp, raw), missing
