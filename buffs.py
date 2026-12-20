@@ -261,6 +261,8 @@ _TEAM_EXCL = re.compile(
     re.I,
 )
 _STACK = re.compile(r"stack|per |for every|each ", re.I)
+_TEAM_ALL = re.compile(r"all (?:nearby )?(?:party members|characters)|(?:nearby|your) party members", re.I)
+_ELEM_COND = re.compile(r"\b(?:pyro|hydro|electro|cryo|anemo|geo|dendro)\b[^.]{0,40}(?:party members|characters)|elemental type|if (?:there|the party)", re.I)
 _OF_STAT = re.compile(
     r"\s*of\s+(?:the\s+)?(?:wielder'?s?\s+|character'?s?\s+|their\s+|your\s+)?(?:max\s*hp|atk|def|elemental mastery|energy recharge)",
     re.I,
@@ -373,6 +375,8 @@ def extract(text, src, kind):
                 continue
             item = {"src": src, "kind": kind, "stat": stat, "val": val, "pct": pct,
                     "stack": bool(_STACK.search(s)), "stacks": stacks, "text": s[:140], "_i": i}
+            if _TEAM_ALL.search(s) and not _ELEM_COND.search(s):
+                item["team"] = True  # يوصل لكل الفريق (يستعمله تقييم الفريق)
             ov = STACK_OVERRIDES.get(f"{norm_key(src)}|{stat}")
             if ov:
                 item["stacks"], item["stack"] = int(ov), True

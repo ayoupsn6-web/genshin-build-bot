@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import io
 import json
 import logging
@@ -9,6 +10,7 @@ import threading
 import time
 import traceback
 import zlib
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
@@ -2041,8 +2043,18 @@ async def admin_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """يمسك رسائل الأدمن أثناء خطوات إضافة/حذف رد (يشتغل قبل باقي الهاندلرز)"""
     m = upd.message
     st = ctx.user_data.get("flow")
+    if m and st and st.get("step") == "b_cmp_uid":
+        await beta_compare_text(upd, ctx, st)
+        raise ApplicationHandlerStop
     if not m or not st or not _is_admin(upd):
         return
+    if st.get("step") == "b_import":
+        if (m.text or "").strip().lower().startswith("/cancel") or norm((m.text or "").strip()) in _CANCEL_WORDS:
+            ctx.user_data.pop("flow", None)
+            await m.reply_text("تم الإلغاء ❌")
+        else:
+            await beta_import_doc(upd, ctx, st)
+        raise ApplicationHandlerStop
     text = (m.text or "").strip()
     if text.startswith("/") and not text.lower().startswith("/cancel"):
         return  # أوامر ثانية تشتغل عادي
@@ -3319,6 +3331,10 @@ async def guide_rating_flow(q, ctx, parts):
         45,
     )
     g = guide_link.grade_rows(rows, overall)
+    try:
+        await board_note(aid, uid, (data.get("playerInfo") or {}).get("nickname"), overall, g)
+    except Exception:
+        log.exception("board note failed")
     await ctx.bot.send_photo(chat_id, photo=img, caption=f"🎯 تقييم بلد {name}: {g} ({overall:.0f}%)")
 
     notes = _guide_stat_notes(rows)
@@ -3349,7 +3365,20 @@ async def guide_rating_flow(q, ctx, parts):
         "\n\nالبفات تفترض إن كل الشروط شغالة (الدايمة والشرطية)، لأن البروفايل ما يحسبها لين تستخدم الشخصية. "
         "الدرجة تعتمد على قرب ستاتك من المطلوب، والأسلحة والقطع ملاحظات فقط."
     )
-    await ctx.bot.send_message(chat_id, text, reply_markup=fix_markup)
+    ct_ = getattr(q.message.chat, "type", "")
+    ex_rows, cur = [], []
+    for act_, feat_, lab_ in (("need", "need", "🎯 وش ينقصني"), ("why", "why", "❓ ليش مو A؟"),
+                              ("gear", "gearwarn", "🔧 القطع"), ("top", "board", "🏆 المتصدرين")):
+        if beta_ok(feat_, uid_req, ct_):
+            cur.append(InlineKeyboardButton(lab_, callback_data=f"bx:{aid}:{uid}:{act_}:{uid_req}"))
+            if len(cur) == 2:
+                ex_rows.append(cur)
+                cur = []
+    if cur:
+        ex_rows.append(cur)
+    if fix_markup:
+        ex_rows += list(fix_markup.inline_keyboard)
+    await ctx.bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(ex_rows) if ex_rows else None)
 
 
 async def cmd_syncguide(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3367,7 +3396,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "bm": 5}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3398,16 +3427,19 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await asyncio.wait_for(guide_rating_flow(q, ctx, parts), 120)
         except asyncio.TimeoutError:
             log.error("guide rating: overall timeout")
+            await err_note("rating", parts[2], parts[1], "overall timeout")
             await ctx.bot.send_message(cid, "التقييم تأخر أكثر من اللازم وانلغى. جرب مرة ثانية بعد شوي.")
         except RatingStageError as e:
             names = {"load_store": "تحميل بيانات الأسماء", "guide_ensure": "بيانات ساندوني", "enka": "Enka",
                      "buffs": "سحب البفات", "render": "رسم الصورة"}
+            await err_note("rating", parts[2], parts[1], f"stage {e.stage}")
             await ctx.bot.send_message(cid, f"وقف التقييم عند مرحلة: {names.get(e.stage, e.stage)}. جرب بعد شوي.")
         except EnkaError as e:
             await ctx.bot.send_message(cid, e.arabic())
         except Exception as e:
             # ملاحظة: q.answer انستدعت من قبل داخل الدالة، فما نعيدها (كانت تفشل بصمت وما توصل رسالة)
             log.exception("guide rating failed")
+            await err_note("rating", parts[2], parts[1], f"{type(e).__name__}: {e}")
             msg = "صار خطأ في تقييم البلد، جرب مرة ثانية."
             if q.from_user.id in ADMIN_IDS:  # للأدمن: تفاصيل الخطأ عشان نعرف السبب بدون اللوج
                 tb = "\n".join(traceback.format_exc().splitlines()[-8:])
@@ -3460,6 +3492,59 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             q.message.chat_id,
             "أرسل الـ UID الجديد (أرقام فقط) وراح يندمج مع حساباتك ✅",
         )
+        return
+
+    # ---- 🧪 التجربة ----
+    if kind == "bt":
+        if q.from_user.id not in ADMIN_IDS:
+            await q.answer("للأدمن فقط.", show_alert=True)
+            return
+        await q.answer()
+        await beta_button(q, ctx, parts)
+        return
+    if kind in ("bw", "bc"):
+        feat = "whatif" if kind == "bw" else "compare"
+        ct = getattr(q.message.chat, "type", "")
+        if not (guide_link.enabled() and rating_allowed(q.from_user.id, ct) and beta_ok(feat, q.from_user.id, ct)):
+            await q.answer("هذي الميزة مو متاحة الحين.", show_alert=True)
+            return
+        try:
+            if kind == "bc":
+                await beta_compare_start(q, ctx, parts)
+            else:
+                await asyncio.wait_for(beta_whatif(q, ctx, parts), 100)
+        except BetaErr as e:
+            await ctx.bot.send_message(q.message.chat_id, str(e))
+        except asyncio.TimeoutError:
+            await err_note(kind, parts[2], parts[1], "timeout")
+            await ctx.bot.send_message(q.message.chat_id, "تأخر الحساب وانلغى، جرب بعد شوي.")
+        except EnkaError as e:
+            await ctx.bot.send_message(q.message.chat_id, e.arabic())
+        except Exception as e:
+            log.exception("beta button failed")
+            await err_note(kind, parts[2], parts[1], f"{type(e).__name__}: {e}")
+            await ctx.bot.send_message(q.message.chat_id, "صار خطأ، جرب مرة ثانية.")
+        return
+
+    if kind in ("bx", "bm"):
+        feat = "team" if kind == "bm" else _BX.get(parts[3], "")
+        ct = getattr(q.message.chat, "type", "")
+        if not (feat and guide_link.enabled() and rating_allowed(q.from_user.id, ct) and beta_ok(feat, q.from_user.id, ct)):
+            await q.answer("هذي الميزة مو متاحة الحين.", show_alert=True)
+            return
+        try:
+            await asyncio.wait_for(beta_team(q, ctx, parts) if kind == "bm" else beta_extra(q, ctx, parts), 100)
+        except BetaErr as e:
+            await ctx.bot.send_message(q.message.chat_id, str(e))
+        except asyncio.TimeoutError:
+            await err_note(kind, parts[1], parts[1], "timeout")
+            await ctx.bot.send_message(q.message.chat_id, "تأخر الحساب وانلغى، جرب بعد شوي.")
+        except EnkaError as e:
+            await ctx.bot.send_message(q.message.chat_id, e.arabic())
+        except Exception as e:
+            log.exception("beta extra failed")
+            await err_note(kind, parts[1], parts[2], f"{type(e).__name__}: {e}")
+            await ctx.bot.send_message(q.message.chat_id, "صار خطأ، جرب مرة ثانية.")
         return
 
     # ---- أزرار البيانات اليدوية (للأدمن) ----
@@ -3521,6 +3606,16 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
                             "🎯 تقييم البلد",
                             callback_data=f"g:{aid}:{uid}::{q.from_user.id}",
                         )])
+                        _ct = getattr(q.message.chat, "type", "")
+                        _b = []
+                        if beta_ok("compare", q.from_user.id, _ct):
+                            _b.append(InlineKeyboardButton("⚖️ مقارنة", callback_data=f"bc:{aid}:{uid}:0:{q.from_user.id}"))
+                        if beta_ok("whatif", q.from_user.id, _ct):
+                            _b.append(InlineKeyboardButton("🔮 ماذا لو", callback_data=f"bw:{aid}:{uid}:0:{q.from_user.id}"))
+                        if beta_ok("team", q.from_user.id, _ct):
+                            _b.append(InlineKeyboardButton("👥 فريق", callback_data=f"bm:{uid}:-:s:{q.from_user.id}"))
+                        if _b:
+                            rows_.append(_b)
                     if q.from_user.id in ADMIN_IDS:
                         rows_.append([InlineKeyboardButton(
                             "⚙️ تعديل الشخصية",
@@ -3964,6 +4059,7 @@ def panel_markup(owner):
                 InlineKeyboardButton("🔎 تعديل برقم", callback_data=f"pn:byid:{owner}"),
             ],
             [InlineKeyboardButton(f"📦 البيانات والبفات  (⚠️ {len(_missing)})", callback_data=f"dt:home:0:{owner}")],
+            [InlineKeyboardButton("🧪 تجربة (إضافات جديدة)", callback_data=f"bt:home:0:{owner}")],
             [InlineKeyboardButton("👥 الجروبات", callback_data="gp:list")],
         ]
     )
@@ -4449,6 +4545,7 @@ async def post_init(app):
     app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
     _load_kits()
     _load_data()
+    _load_beta()
     app.bot_data["gamedata_task"] = asyncio.create_task(gamedata_loop())
     try:
         user_cmds = [BotCommand("start", "القائمة الرئيسية"), BotCommand("myaccount", "حسابي وبيلداتي"),
@@ -4539,7 +4636,14 @@ async def snapshot_refresh(force=False):
         return False
     _SNAP_COOLDOWN[0] = time.time()
     d = await asyncio.to_thread(buffs.build_snapshot)
+    if d:
+        old_s, old_w = dict(buffs.SNAP["sets"]), dict(buffs.SNAP["weapons"])
     if d and buffs.load_snapshot(d):
+        if old_s:  # أول مرة ما في قديم نقارن معه
+            ns = [(v.get("n") or k, bool(v.get("p4"))) for k, v in d["sets"].items() if k not in old_s]
+            nw = [n for k, n in (d.get("weapons") or {}).items() if k not in old_w]
+            if ns or nw:
+                asyncio.create_task(notify_admins_new(ns, nw))
         await _persist("gamedata_snapshot", d)
         _missing_autoclear()
         await _persist("missing_log", _missing)
@@ -4830,6 +4934,702 @@ async def data_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE, st, text):
         await _persist("missing_log", _missing)
         ctx.user_data.pop("flow", None)
         await m.reply_text(f"تم ✅ {st.get('label') or st['key']} = {text} ستاك.", reply_markup=back)
+
+
+# ----------------------------------------------------------------------
+# 🧪 التجربة: كل الإضافات الجديدة في مكان واحد (تجربها أنت أول ثم تفتحها للعامة بمفتاح)
+# ----------------------------------------------------------------------
+BETA_FEATS = {
+    "alerts": "📢 تنبيه الإضافات الجديدة (أدمن)",
+    "selftest": "🔎 فحص البفات الذاتي (أدمن)",
+    "errlog": "📜 سجل الأخطاء (أدمن)",
+    "backup": "💾 نسخة احتياطية (أدمن)",
+    "compare": "⚖️ مقارنة بلدين",
+    "whatif": "🔮 ماذا لو (كونست/ريفاين)",
+    "need": "🎯 وش ينقصني",
+    "why": "❓ ليش مو A؟",
+    "gearwarn": "🔧 تحذير القطع الغلط",
+    "team": "👥 تقييم الفريق",
+    "board": "🏆 متصدرين القروب",
+}
+BETA_PUBLIC = {"compare", "whatif", "need", "why", "gearwarn", "team", "board"}  # ميزات المستخدمين
+_errlog = []
+_board = {}  # aid -> {uid: {n, o, g, t}}
+BETA_MODES = {"test": "🧪 تجربة (أنا)", "on": "🌍 عام (الكل)", "off": "⛔ مقفلة"}
+
+
+class BetaErr(Exception):
+    pass
+
+
+def _beta_fm():
+    try:
+        d = json.loads(_settings.get("beta_fm") or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def beta_feat_mode(feat):
+    m = _beta_fm().get(feat)
+    return m if m in BETA_MODES else "test"  # الافتراضي: تجربة (أنت بس)
+
+
+def _beta_off_set():
+    return {f for f in BETA_FEATS if beta_feat_mode(f) == "off"}
+
+
+def beta_ok(feat, user_id, chat_type="private"):
+    """هل الميزة متاحة لهالمستخدم الحين؟ كل ميزة لها وضعها: تجربة / عام / مقفلة"""
+    m = beta_feat_mode(feat)
+    if m == "off":
+        return False
+    if feat not in BETA_PUBLIC:
+        return user_id in ADMIN_IDS  # أدوات الأدمن
+    if m == "on":
+        return True
+    return user_id in ADMIN_IDS and chat_type == "private"
+
+
+async def err_note(kind, uid, aid, msg):
+    if "errlog" in _beta_off_set():
+        return
+    _errlog.append({"ts": int(time.time()), "kind": kind, "uid": str(uid), "aid": str(aid), "msg": str(msg)[:200]})
+    del _errlog[:-40]
+    try:
+        await _persist("beta_errlog", _errlog)
+    except Exception:
+        log.exception("errlog persist")
+
+
+def _load_beta():
+    try:
+        _errlog[:] = json.loads(_settings.get("beta_errlog") or "[]")
+    except Exception:
+        _errlog.clear()
+    try:
+        _board.clear()
+        _board.update(json.loads(_settings.get("beta_board") or "{}"))
+    except Exception:
+        _board.clear()
+
+
+def beta_markup(owner):
+    def b(label, act, arg="0"):
+        return InlineKeyboardButton(label, callback_data=f"bt:{act}:{arg}:{owner}")
+
+    rows = []
+    for f, label in BETA_FEATS.items():
+        m = beta_feat_mode(f)
+        tag = {"test": "🧪", "on": "🌍", "off": "⛔"}[m] if f in BETA_PUBLIC else ("⛔" if m == "off" else "✅")
+        rows.append([b(f"{tag} {label}", "ft", f)])
+    rows.append([b("🔎 شغّل الفحص الذاتي", "run", "selftest"), b("📜 سجل الأخطاء", "run", "errlog")])
+    rows.append([b("💾 تصدير نسخة", "run", "export"), b("📥 استيراد نسخة", "run", "import")])
+    rows.append([InlineKeyboardButton("🔙 اللوحة", callback_data=f"pn:home:{owner}")])
+    return InlineKeyboardMarkup(rows)
+
+
+BETA_HOME_TEXT = (
+    "🧪 التجربة\n\n"
+    "كل ميزة لها زرها، واضغط عليه عشان تبدّل وضعها:\n"
+    "🧪 تجربة = أنت بس (في الخاص)\n"
+    "🌍 عام = تطلع لكل المستخدمين\n"
+    "⛔ مقفلة = تختفي للكل\n\n"
+    "أدوات الأدمن (✅/⛔) تشتغل لك بس، تشغيل أو إيقاف.\n"
+    "الميزات كلها الحين على 🧪 تجربة. جربها بحسابك: افتح بيلد أي شخصية وقيّم البلد، وتحت النتيجة تلقى الأزرار.\n"
+    "ملاحظة: الأزرار تحتاج كذلك إن تقييم البلد مفتوح للمستخدم."
+)
+
+
+async def beta_button(q, ctx, parts):
+    act, arg, owner = parts[1], parts[2], q.from_user.id
+    chat_id = q.message.chat_id
+    if act == "home":
+        await _dt_show(q, ctx, BETA_HOME_TEXT, beta_markup(owner))
+    elif act == "ft" and arg in BETA_FEATS:
+        cur = beta_feat_mode(arg)
+        order = ["test", "on", "off"] if arg in BETA_PUBLIC else ["test", "off"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else order[0]
+        fm = _beta_fm()
+        fm[arg] = nxt
+        await asyncio.to_thread(set_setting, "beta_fm", json.dumps(fm))
+        await _dt_show(q, ctx, BETA_HOME_TEXT + f"\n\n✅ {BETA_FEATS[arg]}: {BETA_MODES[nxt]}", beta_markup(owner))
+    elif act == "run":
+        if arg == "selftest":
+            await beta_selftest(ctx, chat_id)
+        elif arg == "errlog":
+            await beta_show_errlog(ctx, chat_id)
+        elif arg == "export":
+            await beta_export(ctx, chat_id)
+        elif arg == "import":
+            if "backup" in _beta_off_set():
+                await ctx.bot.send_message(chat_id, "ميزة النسخة الاحتياطية مطفية.")
+                return
+            ctx.user_data["flow"] = {"step": "b_import"}
+            await ctx.bot.send_message(chat_id, "📥 أرسل ملف النسخة الاحتياطية (backup.json) كملف.\nيندمج مع الموجود عندك، وما يمسح شي." + CANCEL_HINT)
+
+
+# ---------- 📢 تنبيه الإضافات الجديدة ----------
+async def notify_admins_new(new_sets, new_weapons):
+    bot = _BOT[0]
+    if not bot or "alerts" in _beta_off_set() or not (new_sets or new_weapons):
+        return
+    lines = []
+    if new_sets:
+        lines.append("🧩 أطقم جديدة: " + "، ".join(
+            f"{n}{'' if p4 else ' (بدون نص 4 قطع للحين)'}" for n, p4 in new_sets[:15]))
+    if new_weapons:
+        lines.append("⚔️ أسلحة جديدة: " + "، ".join(new_weapons[:15]))
+    text = "📢 المصدر انضاف له شي جديد:\n\n" + "\n".join(lines) + "\n\nالبوت يتعرف عليها تلقائي. إذا طلع شي ناقص تلقاه في 📦 الناقص."
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text)
+        except Exception:
+            pass
+
+
+# ---------- 🔎 الفحص الذاتي ----------
+_STATW = re.compile(r"\b(?:ATK|HP|DEF|Elemental Mastery|CRIT|Energy Recharge)\b", re.I)
+_GAINW = re.compile(r"increase|gain|bonus|\+\s*\d", re.I)
+
+
+def _suspicious(text, items):
+    flags = []
+    for b in items:
+        if b.get("uncertain"):
+            flags.append(f"يتراكم وحده مجهول ({b['stat']})")
+    if not [i for i in items if not i.get("info_only")] and text and _STATW.search(text) and _GAINW.search(text) \
+            and re.search(r"\d", text):
+        flags.append("فيه أرقام وستات وما انقرا منه شي")
+    return flags
+
+
+def _wtext(d):
+    r = (d or {}).get("r5") or (d or {}).get("r1")
+    if isinstance(r, dict):
+        r = r.get("description")
+    return r if isinstance(r, str) else ""
+
+
+def _selftest_sync():
+    sets_bad, w_bad = [], []
+    for sid, v in buffs.SNAP["sets"].items():
+        name, txt = v.get("n") or sid, v.get("p4") or ""
+        if buffs.MANUAL_SET_DB.get(buffs.norm_key(name)):
+            continue
+        items = buffs.extract(txt, f"{name} (4pc)", "artifact") + buffs.extract_conv(txt, f"{name} (4pc)", "artifact")
+        fl = _suspicious(txt, items)
+        if fl:
+            sets_bad.append(f"{name}: {'، '.join(fl)}")
+
+    def one(name):
+        try:
+            d = buffs.fetch("weapons", name)
+            if not d:
+                return f"{name}: ما انسحب من المصدر"
+            txt = _wtext(d)
+            items = buffs.weapon_buffs(name, 5) or []
+            fl = _suspicious(txt, items)
+            return f"{name}: {'، '.join(fl)}" if fl else None
+        except Exception as e:
+            return f"{name}: خطأ {type(e).__name__}"
+
+    names = sorted(set(buffs.SNAP["weapons"].values()))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        w_bad = [r for r in ex.map(one, names) if r]
+    return len(buffs.SNAP["sets"]), len(names), sets_bad, w_bad
+
+
+async def beta_selftest(ctx, chat_id):
+    if "selftest" in _beta_off_set():
+        await ctx.bot.send_message(chat_id, "ميزة الفحص الذاتي مطفية.")
+        return
+    if not buffs.SNAP["sets"]:
+        await snapshot_refresh(force=True)
+    if not buffs.SNAP["sets"]:
+        await ctx.bot.send_message(chat_id, "ما عندي لقطة من المصدر للفحص. جرب 🔄 تحديث بيانات المصدر أول.")
+        return
+    wait = await ctx.bot.send_message(chat_id, "⏳ جاري فحص كل الأطقم والأسلحة... (ياخذ أقل من دقيقة)")
+    try:
+        ns, nw, sb, wb = await asyncio.wait_for(asyncio.to_thread(_selftest_sync), 170)
+    except Exception as e:
+        await ctx.bot.send_message(chat_id, f"❌ الفحص وقف: {type(e).__name__}")
+        return
+    finally:
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+    out = [f"🔎 نتيجة الفحص: {ns} طقم، {nw} سلاح.", f"مشبوه: {len(sb)} طقم، {len(wb)} سلاح.",
+           "(مشبوه = النص فيه أرقام وستات والبوت ما فهم منه شي، أو بف يتراكم ما عرف حده. أغلبها طبيعي مثل البفات اللي ما هي ستات.)"]
+    if sb:
+        out.append("\n🧩 الأطقم:\n" + "\n".join("• " + x for x in sb[:30]))
+    if wb:
+        out.append("\n⚔️ الأسلحة:\n" + "\n".join("• " + x for x in wb[:40]))
+    msg = "\n".join(out)
+    for i in range(0, len(msg), 3800):
+        await ctx.bot.send_message(chat_id, msg[i:i + 3800])
+
+
+# ---------- 📜 سجل الأخطاء ----------
+async def beta_show_errlog(ctx, chat_id):
+    if "errlog" in _beta_off_set():
+        await ctx.bot.send_message(chat_id, "ميزة سجل الأخطاء مطفية.")
+        return
+    if not _errlog:
+        await ctx.bot.send_message(chat_id, "📜 السجل فاضي ✅")
+        return
+    lines = []
+    for e in reversed(_errlog[-15:]):
+        t = datetime.fromtimestamp(e["ts"], timezone.utc).strftime("%m-%d %H:%M")
+        lines.append(f"• {t} UTC | {e['kind']} | UID {e['uid']} | شخصية {e['aid']}\n  {e['msg']}")
+    await ctx.bot.send_message(chat_id, "📜 آخر الأخطاء:\n\n" + "\n".join(lines))
+
+
+# ---------- 💾 نسخة احتياطية ----------
+async def beta_export(ctx, chat_id):
+    if "backup" in _beta_off_set():
+        await ctx.bot.send_message(chat_id, "ميزة النسخة الاحتياطية مطفية.")
+        return
+    data = {"version": 1, "ts": int(time.time()), "manual_sets": buffs.MANUAL_SET_DB,
+            "manual_weapons": buffs.MANUAL_WEAPONS, "manual_kits": buffs.MANUAL_KITS,
+            "stack_overrides": buffs.STACK_OVERRIDES}
+    raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    bio = io.BytesIO(raw)
+    bio.name = "backup.json"
+    await ctx.bot.send_document(chat_id, document=bio, filename="backup.json",
+                                caption=f"💾 {len(buffs.MANUAL_SET_DB)} طقم، {len(buffs.MANUAL_WEAPONS)} سلاح، "
+                                        f"{len(buffs.MANUAL_KITS)} شخصية، {len(buffs.STACK_OVERRIDES)} ستاكات")
+
+
+async def beta_import_doc(upd, ctx, st):
+    m = upd.message
+    if not m.document:
+        await m.reply_text("أرسل الملف كملف (مو نص)." + CANCEL_HINT)
+        return
+    try:
+        f = await m.document.get_file()
+        data = json.loads(bytes(await f.download_as_bytearray()).decode("utf-8"))
+        assert isinstance(data, dict) and data.get("version") == 1
+    except Exception:
+        await m.reply_text("هذا مو ملف نسخة صالح. أرسل backup.json اللي صدّرته من البوت." + CANCEL_HINT)
+        return
+    n = {}
+    for key, target in (("manual_sets", buffs.MANUAL_SET_DB), ("manual_weapons", buffs.MANUAL_WEAPONS),
+                        ("stack_overrides", buffs.STACK_OVERRIDES)):
+        src = data.get(key) if isinstance(data.get(key), dict) else {}
+        target.update(src)
+        n[key] = len(src)
+        await _persist(key, target)
+    kits = data.get("manual_kits") if isinstance(data.get("manual_kits"), dict) else {}
+    for k, v in kits.items():
+        if isinstance(v, dict):
+            buffs.MANUAL_KITS.setdefault(k, {}).update(v)
+    await asyncio.to_thread(_save_kits)
+    ctx.user_data.pop("flow", None)
+    await m.reply_text(f"تم الاستيراد ✅ {n['manual_sets']} طقم، {n['manual_weapons']} سلاح، "
+                       f"{len(kits)} شخصية، {n['stack_overrides']} ستاكات (انضافت للموجود).")
+
+
+# ---------- تقييم قابل لإعادة الاستخدام (للمقارنة وماذا لو) ----------
+async def _beta_prep():
+    try:
+        await _stage("load_store", load_store(), 25)
+    except RatingStageError:
+        if _store["chars"] is None:
+            raise
+    try:
+        await _stage("guide_ensure", guide_ensure(), 30)
+    except RatingStageError:
+        pass
+    if not guide_link.snapshot_info()["count"]:
+        raise BetaErr("ربط بوت ساندوني ما اشتغل الحين، جرب بعد شوي.")
+
+
+async def eval_core(aid, avatar, cons=None, refine=None):
+    char = guide_link.find(aid, char_name_en(aid))
+    targets = guide_link.parse_targets(char) if char else []
+    if not targets:
+        raise BetaErr(f"ما عندي ستات مطلوبة لـ{char_name(aid)} في ساندوني للحين.")
+    fp = avatar.get("fightPropMap") or {}
+    real_cons = len(avatar.get("talentIdList") or [])
+    weapon, arts = split_equipment(avatar)
+    if sets_need_ids(arts) or (weapon and weapon_name(weapon).startswith("Weapon ")):
+        try:
+            await _stage("snapshot", snapshot_refresh(), 90)
+        except Exception:
+            log.exception("beta snapshot")
+    sets = equipped_sets(arts)
+    wname = weapon_name(weapon) if weapon else ""
+    if wname.startswith("Weapon "):
+        wname = ""
+    aff = list((((weapon or {}).get("weapon") or {}).get("affixMap") or {}).values())
+    real_refine = (aff[0] + 1) if aff else 1
+    c = real_cons if cons is None else cons
+    r = real_refine if refine is None else refine
+    found, missing = await _stage(
+        "buffs", asyncio.to_thread(buffs.collect, char_name_en(aid), c, wname, r, sets, fp), 50)
+    if any(m_.startswith("مهارات الشخصية") for m_ in missing):
+        raise BetaErr(f"{char_name(aid)} شخصية جديدة وبياناتها لسه ما تحدثت في المصدر.")
+    rows, overall = guide_link.evaluate_stats(fp, targets, found)
+    return {"rows": rows, "overall": overall, "grade": guide_link.grade_rows(rows, overall), "cons": c,
+            "refine": r, "real_cons": real_cons, "real_refine": real_refine, "wname": wname, "has_weapon": bool(weapon),
+            "sets": sets, "found": found, "fp": fp, "targets": targets, "char": char, "arts": arts}
+
+
+def _fmtv(stat, v):
+    try:
+        return en(guide_link.fmt(stat, v))
+    except Exception:
+        return en(f"{v:g}")
+
+
+async def _beta_get_avatar(uid, aid):
+    data = await _stage("enka", fetch_player(uid), 30)
+    return next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
+
+
+# ---------- 🔮 ماذا لو ----------
+def _whatif_markup(aid, uid, owner, c, r, has_weapon):
+    rows = [[InlineKeyboardButton(("✅ " if i == c else "") + f"C{i}", callback_data=f"bw:{aid}:{uid}:{i}{r}:{owner}")
+             for i in range(7)]]
+    if has_weapon:
+        rows.append([InlineKeyboardButton(("✅ " if i == r else "") + f"R{i}", callback_data=f"bw:{aid}:{uid}:{c}{i}:{owner}")
+                     for i in range(1, 6)])
+    return InlineKeyboardMarkup(rows)
+
+
+async def beta_whatif(q, ctx, parts):
+    """bw:{aid}:{uid}:{CR}:{owner}  (CR = كونست+ريفاين مثل 35، أو 0 أول مرة)"""
+    aid, uid, cr = parts[1], parts[2], parts[3]
+    first = cr == "0"
+    await q.answer("⏳")
+    await _beta_prep()
+    avatar = await _beta_get_avatar(uid, aid)
+    if not avatar:
+        await ctx.bot.send_message(q.message.chat_id, "ما لقيت بيانات الشخصية. اكتب حسابي من جديد.")
+        return
+    base = await eval_core(aid, avatar)
+    c, r = (base["cons"], base["refine"]) if first else (int(cr[0]), int(cr[1]))
+    res = base if (c, r) == (base["cons"], base["refine"]) else await eval_core(aid, avatar, c, r)
+    lines = [f"🔮 ماذا لو — {char_name(aid)}",
+             f"افتراض: C{c}" + (f" / R{r}" if base["has_weapon"] else "") +
+             f"   (الفعلي: C{base['real_cons']}" + (f" / R{base['real_refine']}" if base["has_weapon"] else "") + ")",
+             f"الدرجة: {res['grade']} ({res['overall']:.0f}%)   الفعلي: {base['grade']} ({base['overall']:.0f}%)", ""]
+    b_rows = {x["stat"]: x for x in base["rows"]}
+    for x in res["rows"]:
+        d = x["actual"] - (b_rows.get(x["stat"]) or x)["actual"]
+        arrow = f"  ({'+' if d > 0 else ''}{_fmtv(x['stat'], d)})" if abs(d) > 1e-9 else ""
+        lines.append(f"• {x['stat']}: {_fmtv(x['stat'], x['actual'])} / {_fmtv(x['stat'], x['lo'])}{arrow}")
+    lines.append("\nيحسب البفات بس (البروفايل ثابت): الكونست يفتح بفات المهارات، والريفاين يغير بف السلاح.")
+    markup = _whatif_markup(aid, uid, q.from_user.id, c, r, base["has_weapon"])
+    text = "\n".join(lines)
+    if first:
+        await ctx.bot.send_message(q.message.chat_id, text, reply_markup=markup)
+    else:
+        try:
+            await q.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass  # نفس النص (ضغط على نفس الخيار)
+
+
+# ---------- ⚖️ مقارنة بلدين ----------
+async def beta_compare_start(q, ctx, parts):
+    aid, uid = parts[1], parts[2]
+    await q.answer()
+    ctx.user_data["flow"] = {"step": "b_cmp_uid", "aid": aid, "uid": uid}
+    await ctx.bot.send_message(
+        q.message.chat_id,
+        f"⚖️ مقارنة بلد {char_name(aid)}\n\nأرسل UID اللاعب الثاني (9 أرقام) وأقارن بلدك ببلده لنفس الشخصية.\n"
+        "لازم تكون الشخصية في فاترينته ومفعّل إظهار التفاصيل." + CANCEL_HINT)
+
+
+async def beta_compare_text(upd, ctx, st):
+    m = upd.message
+    text = (m.text or "").strip()
+    if text.startswith("/"):
+        return
+    if norm(text) in _CANCEL_WORDS:
+        ctx.user_data.pop("flow", None)
+        await m.reply_text("تم الإلغاء ❌")
+        return
+    ct = getattr(m.chat, "type", "private")
+    if not beta_ok("compare", upd.effective_user.id, ct):
+        ctx.user_data.pop("flow", None)
+        return
+    uid2 = re.sub(r"\D", "", text)
+    if len(uid2) != 9:
+        await m.reply_text("أرسل UID من 9 أرقام." + CANCEL_HINT)
+        return
+    ctx.user_data.pop("flow", None)
+    aid = st["aid"]
+    wait = await m.reply_text("⏳ جاري المقارنة...")
+    try:
+        await _beta_prep()
+        mine = await _beta_get_avatar(st["uid"], aid)
+        other = await _beta_get_avatar(uid2, aid)
+        if not mine:
+            await m.reply_text("ما لقيت شخصيتك. اكتب حسابي من جديد.")
+            return
+        if not other:
+            await m.reply_text("هذا اللاعب ما عنده الشخصية في فاترينته (أو التفاصيل مخفية).")
+            return
+        a, b = await asyncio.gather(eval_core(aid, mine), eval_core(aid, other))
+    except BetaErr as e:
+        await m.reply_text(str(e))
+        return
+    except EnkaError as e:
+        await m.reply_text(e.arabic())
+        return
+    except Exception as e:
+        log.exception("compare failed")
+        await err_note("compare", st["uid"], aid, f"{type(e).__name__}: {e}")
+        await m.reply_text("صار خطأ في المقارنة، جرب مرة ثانية.")
+        return
+    finally:
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+
+    def gear(x):
+        s = "، ".join(f"{en(n)} ×{c}" for n, c in x["sets"].items()) or "—"
+        return (en(x['wname']) if x['wname'] else '—') + (f" R{x['refine']}" if x["has_weapon"] else "") + f" | {s} | C{x['cons']}"
+
+    lines = [f"⚖️ مقارنة بلد {char_name(aid)}", "",
+             f"أنت: {a['grade']} ({a['overall']:.0f}%)", f"  {gear(a)}",
+             f"الثاني: {b['grade']} ({b['overall']:.0f}%)", f"  {gear(b)}", ""]
+    brow = {x["stat"]: x for x in b["rows"]}
+    for x in a["rows"]:
+        y = brow.get(x["stat"])
+        if not y:
+            continue
+        d = x["actual"] - y["actual"]
+        mark = "🟢" if d > 1e-9 else ("🔴" if d < -1e-9 else "⚪")
+        lines.append(f"{mark} {x['stat']}: أنت {_fmtv(x['stat'], x['actual'])} | الثاني {_fmtv(x['stat'], y['actual'])} "
+                     f"| المطلوب {_fmtv(x['stat'], x['lo'])}")
+    lines.append("\n🟢 أنت أعلى، 🔴 الثاني أعلى. الأرقام تشمل البفات.")
+    await m.reply_text("\n".join(lines))
+
+
+# ---------- 🏆 متصدرين القروب ----------
+async def board_note(aid, game_uid, nickname, overall, grade):
+    """يسجل آخر درجة للاعب على الشخصية (بالاسم داخل اللعبة بس، بدون UID في العرض). ما يسجل إلا إذا الميزة مو مقفلة"""
+    if beta_feat_mode("board") == "off":
+        return
+    d = _board.setdefault(str(aid), {})
+    d[str(game_uid)] = {"n": (nickname or "؟")[:24], "o": round(float(overall), 1), "g": grade, "t": int(time.time())}
+    if len(d) > 40:
+        for k in sorted(d, key=lambda x: d[x]["o"])[:len(d) - 40]:
+            d.pop(k, None)
+    await _persist("beta_board", _board)
+
+
+def board_text(aid, my_uid):
+    d = _board.get(str(aid)) or {}
+    if not d:
+        return f"🏆 لسه ما في أحد قيّم بلد {char_name(aid)}. كن أول واحد!"
+    ranked = sorted(d.items(), key=lambda kv: -kv[1]["o"])
+    lines = [f"🏆 أفضل بلدات {char_name(aid)} في القروب\n"]
+    medals = ["🥇", "🥈", "🥉"]
+    for i, (u, v) in enumerate(ranked[:10]):
+        me = " ← أنت" if u == str(my_uid) else ""
+        lines.append(f"{medals[i] if i < 3 else str(i + 1) + '.'} {en(v['n'])} — {v['g']} ({v['o']:.0f}%){me}")
+    pos = next((i for i, (u, _v) in enumerate(ranked) if u == str(my_uid)), None)
+    if pos is not None and pos >= 10:
+        lines.append(f"\nترتيبك: {pos + 1} من {len(ranked)}")
+    lines.append("\nالدرجة تتحدث كل ما تقيّم بلدك من جديد.")
+    return "\n".join(lines)
+
+
+# ---------- ❓ ليش مو A؟  /  🎯 وش ينقصني ----------
+_NEXT_GRADE = {"C": ("B", 70, 0), "B": ("A", 85, 75), "A": ("S", 95, 90)}
+
+
+def why_text(res, name):
+    rows, overall, g = res["rows"], res["overall"], res["grade"]
+    weakest = min((r["pct"] for r in rows), default=100.0)
+    if g == "S":
+        return f"❓ بلد {name} درجته S ({overall:.0f}%). ما في شي يخسرك 👌"
+    ng, need_ov, need_wk = _NEXT_GRADE[g]
+    n = len(rows) or 1
+    loss = sorted(((100 - r["pct"]) / n, r) for r in rows if r["pct"] < 99.5)
+    loss.reverse()
+    lines = [f"❓ ليش {name} درجته {g} مو {ng}؟", "",
+             f"للـ{ng} لازم المعدل {need_ov}% وأضعف ستات ما ينزل عن {need_wk}%.",
+             f"عندك: المعدل {overall:.0f}%، وأضعف ستات {weakest:.0f}%.", ""]
+    if not loss:
+        lines.append("كل الستات مكتملة، الفرق بس في تقريب الأرقام.")
+    for pts, r in loss[:3]:
+        lines.append(f"• {r['stat']}: {_fmtv(r['stat'], r['actual'])} من {_fmtv(r['stat'], r['lo'])} "
+                     f"({r['pct']:.0f}%) يخسرك {pts:.1f} نقطة من المعدل")
+    if loss:
+        top = loss[0][1]
+        gain = loss[0][0]
+        lines.append(f"\n👉 أكبر خسارة: {top['stat']}. لو كملته يرتفع المعدل إلى حوالي {overall + gain:.0f}%.")
+    return "\n".join(lines)
+
+
+_ROLL = {"CR": 3.3, "CD": 6.6, "ER": 5.5, "EM": 19.8}  # متوسط رول السب ستات (5 نجوم)
+_ROLL_PCT_BASE = {"HP": ("1", 4.96), "ATK": ("4", 4.96), "DEF": ("7", 6.2)}  # نسبة من البيس
+
+
+def need_text(res, name):
+    rows, fp = res["rows"], res["fp"]
+    n = len(rows) or 1
+    gaps = sorted(((100 - r["pct"]) / n, r) for r in rows if r["actual"] < r["lo"] * 0.995)
+    gaps.reverse()
+    if not gaps:
+        return f"🎯 {name}: كل الستات المطلوبة مكتملة ✅"
+    lines = [f"🎯 وش ينقص {name}؟ (بالأولوية)", ""]
+    for _pts, r in gaps:
+        miss = r["lo"] - r["actual"]
+        st = r["stat"]
+        if st in _ROLL:
+            rolls = math.ceil(miss / _ROLL[st])
+            hint = f"≈ {rolls} رول سب ستات"
+        elif st in _ROLL_PCT_BASE:
+            key, pct = _ROLL_PCT_BASE[st]
+            per = fp.get(key, 0) * pct / 100
+            hint = f"≈ {math.ceil(miss / per)} رول (%)" if per > 0 else ""
+        else:
+            hint = "غالبا من الستات الرئيسي (كأس/تاج) أو سلاح"
+        lines.append(f"• {st}: ينقصك {_fmtv(st, miss)}  {hint}".rstrip())
+    lines.append("\nالأرقام تقريبية (متوسط رول 5 نجوم) وتشمل البفات المحسوبة. ركّز على أول بند أو بندين.")
+    return "\n".join(lines)
+
+
+def gear_warn_text(res, name):
+    char = res["char"]
+    mains = {}
+    for a in res["arts"]:
+        f = a.get("flat") or {}
+        if f.get("equipType"):
+            mains[f["equipType"]] = (f.get("reliquaryMainstat") or {}).get("mainPropId", "")
+    known = {n: c for n, c in res["sets"].items() if not n.startswith("Unknown set")}
+    checks = guide_link.check_gear(char, res["wname"], known, mains)
+    warns = [c for c in checks if c[0] == "warn"]
+    if not warns:
+        return f"🔧 {name}: ما لقيت قطع أو ستات رئيسي غلط حسب دليل ساندوني ✅"
+    notes = _guide_gear_notes(warns)
+    return f"🔧 تحذيرات قطع {name}:\n\n" + "\n\n".join(f"{ic} {t}" for ic, t in notes)
+
+
+_BX = {"why": "why", "need": "need", "gear": "gearwarn", "top": "board"}
+
+
+async def beta_extra(q, ctx, parts):
+    """bx:{aid}:{uid}:{act}:{owner}"""
+    aid, uid, act = parts[1], parts[2], parts[3]
+    await q.answer("⏳")
+    cid = q.message.chat_id
+    if act == "top":
+        await ctx.bot.send_message(cid, board_text(aid, uid))
+        return
+    await _beta_prep()
+    avatar = await _beta_get_avatar(uid, aid)
+    if not avatar:
+        await ctx.bot.send_message(cid, "ما لقيت بيانات الشخصية. اكتب حسابي من جديد.")
+        return
+    res = await eval_core(aid, avatar)
+    name = char_name(aid)
+    txt = {"why": why_text, "need": need_text, "gear": gear_warn_text}[act](res, name)
+    await ctx.bot.send_message(cid, txt)
+
+
+# ---------- 👥 تقييم الفريق ----------
+def _team_markup(avs, uid, sel, owner):
+    rows, row = [], []
+    for i, a in enumerate(avs[:8]):
+        mark = "✅ " if str(i) in sel else ""
+        row.append(InlineKeyboardButton(mark + char_name(a.get("avatarId"))[:14],
+                                        callback_data=f"bm:{uid}:{sel or '-'}:t{i}:{owner}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    n = len(sel)
+    if n >= 2:
+        rows.append([InlineKeyboardButton(f"▶️ احسب الفريق ({n})", callback_data=f"bm:{uid}:{sel}:go:{owner}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def beta_team(q, ctx, parts):
+    """bm:{uid}:{sel}:{k}:{owner}  k = s (بداية) | tN (تبديل شخصية) | go (احسب)"""
+    uid, sel, k = parts[1], ("" if parts[2] == "-" else parts[2]), parts[3]
+    await q.answer()
+    data = await _stage("enka", fetch_player(uid), 30)
+    avs = data.get("avatarInfoList") or []
+    if len(avs) < 2:
+        await ctx.bot.send_message(q.message.chat_id, "لازم تكون عندك شخصيتين على الأقل في الفاترينة.")
+        return
+    if k.startswith("t") and k[1:].isdigit():
+        i = k[1:]
+        sel = sel.replace(i, "") if i in sel else (sel + i if len(sel) < 4 else sel)
+        sel = "".join(sorted(sel))
+    if k != "go":
+        text = "👥 تقييم الفريق\n\nاختر من 2 إلى 4 شخصيات من فاترينتك، وبعدين اضغط احسب."
+        markup = _team_markup(avs, uid, sel, q.from_user.id)
+        if k == "s":
+            await ctx.bot.send_message(q.message.chat_id, text, reply_markup=markup)
+        else:
+            try:
+                await q.message.edit_reply_markup(reply_markup=markup)
+            except Exception:
+                pass
+        return
+    members = [avs[int(i)] for i in sel if i.isdigit() and int(i) < len(avs)]
+    if len(members) < 2:
+        await ctx.bot.send_message(q.message.chat_id, "اختر شخصيتين على الأقل.")
+        return
+    await _beta_prep()
+    ev, skipped = [], []
+    for a in members:
+        aid = str(a.get("avatarId"))
+        try:
+            ev.append((aid, a, await eval_core(aid, a)))
+        except BetaErr:
+            skipped.append(char_name(aid))
+    if len(ev) < 2:
+        await ctx.bot.send_message(q.message.chat_id, "ما قدرت أقيّم شخصيتين على الأقل (ينقصهم ستات من ساندوني أو بيانات جديدة).")
+        return
+    # البفات اللي تقول "لكل الفريق" تروح لباقي الأعضاء (نفس المصدر ما يتكرر)
+    lines = ["👥 تقييم الفريق (مع بفات بعض)", ""]
+    weakest = None
+    for aid, a, r in ev:
+        own = {(b["src"], b["stat"]) for b in r["found"]}
+        shared, seen = [], set()
+        for aid2, _a2, r2 in ev:
+            if aid2 == aid:
+                continue
+            for b in r2["found"]:
+                if b.get("team") and not b.get("pool") and not b.get("conv"):
+                    base_src = b["src"]
+                    key = (base_src, b["stat"])
+                    if key in own or key in seen:
+                        continue
+                    seen.add(key)
+                    shared.append(dict(b, src=f"{char_name(aid2)}: {base_src}", uncertain=False))
+        rows2, ov2 = guide_link.evaluate_stats(r["fp"], r["targets"], r["found"] + shared)
+        g2 = guide_link.grade_rows(rows2, ov2)
+        d = ov2 - r["overall"]
+        lines.append(f"• {char_name(aid)}: {r['grade']} ({r['overall']:.0f}%) ← {g2} ({ov2:.0f}%)" + (f"  (+{d:.0f})" if d >= 0.5 else ""))
+        added = []
+        for row in rows2:
+            for s_ in row["srcs"]:
+                if ": " in s_["src"] and s_["amt"] > 0:
+                    added.append(f"{en(s_['src'])} → {row['stat']} +{_fmtv(row['stat'], s_['amt'])}")
+        for t in added[:3]:
+            lines.append(f"   ＋ {t}")
+        if weakest is None or ov2 < weakest[0]:
+            weakest = (ov2, char_name(aid))
+    if weakest:
+        lines.append(f"\n🔻 أضعف حلقة: {weakest[1]} ({weakest[0]:.0f}%)")
+    if skipped:
+        lines.append("ما انحسبوا: " + "، ".join(skipped))
+    lines.append("\nالبفات المتبادلة تشمل اللي نصها \"كل أعضاء الفريق\" بس (بدون شروط عنصر)، وما تتكرر لو نفس المصدر عند أكثر من واحد.")
+    await ctx.bot.send_message(q.message.chat_id, "\n".join(lines))
 
 
 async def cmd_panel(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
