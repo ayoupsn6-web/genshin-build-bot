@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
@@ -3137,10 +3138,14 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await ctx.bot.send_message(cid, f"وقف التقييم عند مرحلة: {names.get(e.stage, e.stage)}. جرب بعد شوي.")
         except EnkaError as e:
             await ctx.bot.send_message(cid, e.arabic())
-        except Exception:
+        except Exception as e:
             # ملاحظة: q.answer انستدعت من قبل داخل الدالة، فما نعيدها (كانت تفشل بصمت وما توصل رسالة)
             log.exception("guide rating failed")
-            await ctx.bot.send_message(cid, "صار خطأ في تقييم البلد، جرب مرة ثانية.")
+            msg = "صار خطأ في تقييم البلد، جرب مرة ثانية."
+            if q.from_user.id in ADMIN_IDS:  # للأدمن: تفاصيل الخطأ عشان نعرف السبب بدون اللوج
+                tb = "\n".join(traceback.format_exc().splitlines()[-8:])
+                msg += f"\n\n🛠 {type(e).__name__}: {str(e)[:300]}\n{tb[-1200:]}"
+            await ctx.bot.send_message(cid, msg)
         finally:
             if wait:
                 try:
