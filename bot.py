@@ -3036,7 +3036,8 @@ async def guide_rating_flow(q, ctx, parts):
     # تأكد إن guide_link فعلا حسب بفات التحويل (مسطّحة)، وإلا نضيفها على الستات مباشرة
     conv_items = [b for b in found if "\u2192" in str(b.get("src", ""))]
     applied = {sx.get("src") for r in rows for sx in (r.get("srcs") or [])}
-    unapplied = [b for b in conv_items if b["src"] not in applied]
+    row_stats = {r["stat"] for r in rows}
+    unapplied = [b for b in conv_items if b["stat"] in row_stats and b["src"] not in applied]
     manual_notes = []
     if unapplied:
         log.warning("guide_link ignored %s conversion buffs, injecting into fp", len(unapplied))

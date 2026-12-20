@@ -210,23 +210,52 @@ def grade_rows(rows, overall):
 CAT_LABEL = {"ELEM": "Elemental DMG", "PHYS": "Physical DMG", "HEAL": "Healing", "CRIT": "Crit"}
 
 
-def evaluate_stats(fp, targets):
-    """يرجع (rows, overall%). كل صف: stat, actual, lo, hi, pct, status(ok/near/low/over)"""
-    act = actual_stats(fp)
+_BUFF_BASE = {"HP": "1", "ATK": "4", "DEF": "7"}  # البيس (شخصية + سلاح) اللي تنضرب فيه نسب HP% / ATK% / DEF%
+
+
+def _buff_amount(b, fp):
+    """مقدار البف بوحدة الستات نفسها (رقم لـ HP/ATK/DEF/EM، ونقاط مئوية لـ CR/CD/ER)"""
+    st, val = b.get("stat"), b.get("val", 0)
+    if st in _BUFF_BASE:
+        return val / 100 * fp.get(_BUFF_BASE[st], 0) if b.get("pct") else val
+    if st == "EM":
+        return val if not b.get("pct") else 0.0
+    if st in ("CR", "CD", "ER"):
+        return val if b.get("pct") else 0.0
+    return 0.0
+
+
+def evaluate_stats(fp, targets, buffs=None):
+    """
+    يرجع (rows, overall%). كل صف: stat, panel, buff, actual, lo, hi, pct, status(ok/near/low/over), srcs
+    panel = ستات البروفايل، buff = مجموع البفات (سلاح/طقم/مهارات/تحويلات)، actual = panel + buff.
+    """
+    panel_all = actual_stats(fp)
     rows = []
     for t in targets:
-        a, lo, hi = act.get(t["stat"], 0), t["lo"], t["hi"]
+        st, lo, hi = t["stat"], t["lo"], t["hi"]
+        srcs = []
+        for b in buffs or []:
+            if b.get("stat") != st:
+                continue
+            amt = _buff_amount(b, fp)
+            if amt > 0:
+                srcs.append({"src": b.get("src", "?"), "amt": amt, "stack": bool(b.get("stack"))})
+        panel = panel_all.get(st, 0)
+        buff = sum(s["amt"] for s in srcs)
+        a = panel + buff
         pct = min(a / lo, 1.0) * 100 if lo > 0 else 100.0
         if a >= lo * 0.995:
             status = "ok"
             # كريت ريت فوق 100% مهدور
-            if t["stat"] == "CR" and a > 100.5:
+            if st == "CR" and a > 100.5:
                 status = "over"
         elif a >= lo * 0.9:
             status = "near"
         else:
             status = "low"
-        rows.append({"stat": t["stat"], "actual": a, "lo": lo, "hi": hi, "pct": pct, "status": status})
+        rows.append({"stat": st, "panel": panel, "buff": buff, "srcs": srcs, "actual": a,
+                     "lo": lo, "hi": hi, "pct": pct, "status": status})
     overall = sum(r["pct"] for r in rows) / len(rows) if rows else 0.0
     return rows, overall
 
