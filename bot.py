@@ -2824,7 +2824,7 @@ def char_name_en(aid):
 
 
 # ----------------------------------------------------------------------
-# تقييم البلد (Build Rating): يقارن ستات الشخصية بالستات المطلوبة من بوت ساندوني
+# تقييم البلد (Build Rating): يقارن ستات الشخصية بالستات المطلوبة من بوت ساندروني
 # الربط عن طريق guide_link.py (نسخة JSON للقراءة فقط، بدون قاعدة مشتركة)
 # ----------------------------------------------------------------------
 def _guide_save(txt):
@@ -2832,7 +2832,7 @@ def _guide_save(txt):
 
 
 async def guide_ensure(force=False):
-    """يحدّث بيانات ساندوني إذا انتهت صلاحيتها. يرجع (نجح؟, رسالة)"""
+    """يحدّث بيانات ساندروني إذا انتهت صلاحيتها. يرجع (نجح؟, رسالة)"""
     if not guide_link.enabled():
         return False, "الربط مو مفعّل"
     return await asyncio.to_thread(guide_link.refresh_sync, _guide_save, force)
@@ -3116,7 +3116,7 @@ def _guide_gear_notes(checks):
             if lvl == "ok":
                 out.append((ic, f"طقم القطع ({names}) ضمن الموصى به."))
             else:
-                out.append((ic, f"طقم ({names}) معروف عندي وبفاته انحسبت، بس مو ضمن الأطقم المذكورة لهالشخصية في دليل ساندوني."))
+                out.append((ic, f"طقم ({names}) معروف عندي وبفاته انحسبت، بس مو ضمن الأطقم المذكورة لهالشخصية في دليل ساندروني."))
         elif kind == "main":
             L = guide_link.CAT_LABEL
             want = " / ".join(en(L.get(w, w)) for w in info["want"])
@@ -3187,7 +3187,7 @@ def _inject_into_fp(fp, items):
 
 
 async def guide_rating_flow(q, ctx, parts):
-    """g:{aid}:{uid}::{owner} → تقييم بلد الشخصية: ستات البروفايل + البفات مقابل الستات المطلوبة (من ساندوني)"""
+    """g:{aid}:{uid}::{owner} → تقييم بلد الشخصية: ستات البروفايل + البفات مقابل الستات المطلوبة (من ساندروني)"""
     aid, uid = parts[1], parts[2]
     chat_id = q.message.chat_id
     await q.answer("⏳ جاري تقييم البلد...")
@@ -3197,7 +3197,7 @@ async def guide_rating_flow(q, ctx, parts):
     except RatingStageError:
         if _store["chars"] is None:
             raise
-    # ساندوني: إذا تأخر نكمل على النسخة المحفوظة
+    # ساندروني: إذا تأخر نكمل على النسخة المحفوظة
     try:
         ok, msg = await _stage("guide_ensure", guide_ensure(), 30)
     except RatingStageError:
@@ -3205,7 +3205,7 @@ async def guide_rating_flow(q, ctx, parts):
     snap = guide_link.snapshot_info()
     if not snap["count"]:
         log.warning("guide link unavailable: %s", msg)
-        await ctx.bot.send_message(chat_id, "ربط بوت ساندوني ما اشتغل الحين، جرب بعد شوي.")
+        await ctx.bot.send_message(chat_id, "ربط بوت ساندروني ما اشتغل الحين، جرب بعد شوي.")
         return
     if not ok:
         log.warning("guide refresh failed, using cached copy: %s", msg)
@@ -3220,8 +3220,8 @@ async def guide_rating_flow(q, ctx, parts):
     if not targets:
         await ctx.bot.send_message(
             chat_id,
-            f"ما عندي ستات مطلوبة لـ{name} في بوت ساندوني للحين.\n"
-            "تأكد إن الشخصية مضافة في ساندوني وفيها ستات مطلوبة.",
+            f"ما عندي ستات مطلوبة لـ{name} في بوت ساندروني للحين.\n"
+            "تأكد إن الشخصية مضافة في ساندروني وفيها ستات مطلوبة.",
         )
         return
     fp = avatar.get("fightPropMap") or {}
@@ -3386,7 +3386,7 @@ async def guide_rating_flow(q, ctx, parts):
 
 
 async def cmd_syncguide(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/syncguide = سحب بيانات ساندوني الحين (للأدمن)"""
+    """/syncguide = سحب بيانات ساندروني الحين (للأدمن)"""
     if not _is_admin(upd):
         return
     ok, msg = await guide_ensure(force=True)
@@ -3434,7 +3434,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await err_note("rating", parts[2], parts[1], "overall timeout")
             await ctx.bot.send_message(cid, "التقييم تأخر أكثر من اللازم وانلغى. جرب مرة ثانية بعد شوي.")
         except RatingStageError as e:
-            names = {"load_store": "تحميل بيانات الأسماء", "guide_ensure": "بيانات ساندوني", "enka": "Enka",
+            names = {"load_store": "تحميل بيانات الأسماء", "guide_ensure": "بيانات ساندروني", "enka": "Enka",
                      "buffs": "سحب البفات", "render": "رسم الصورة"}
             await err_note("rating", parts[2], parts[1], f"stage {e.stage}")
             await ctx.bot.send_message(cid, f"وقف التقييم عند مرحلة: {names.get(e.stage, e.stage)}. جرب بعد شوي.")
@@ -3711,7 +3711,7 @@ HELP_ADMIN = (
     "▫️ /myid\n"
     "يعرض آيديك (تحطه في ADMIN_IDS).\n\n"
     "▫️ /syncguide\n"
-    "يسحب بيانات بوت ساندوني الحين (الستات المطلوبة لتقييم البلد).\n\n"
+    "يسحب بيانات بوت ساندروني الحين (الستات المطلوبة لتقييم البلد).\n\n"
     "💡 التعديلات تتحفظ في القاعدة وتشتغل فوراً. "
     "إذا استخدمت SQLite على Render المجاني ممكن تضيع مع إعادة النشر، "
     "فالأفضل PostgreSQL."
@@ -4556,7 +4556,7 @@ async def post_init(app):
         for admin in ADMIN_IDS:
             try:
                 await app.bot.set_my_commands(
-                    user_cmds + [BotCommand("panel", "🛠 لوحة الأدمن"), BotCommand("syncguide", "مزامنة ساندوني")],
+                    user_cmds + [BotCommand("panel", "🛠 لوحة الأدمن"), BotCommand("syncguide", "مزامنة ساندروني")],
                     scope=BotCommandScopeChat(admin),
                 )
             except Exception:
@@ -4706,7 +4706,7 @@ def data_markup(owner):
         [b("➕ طقم", "new", "set"), b("➕ سلاح", "new", "wp")],
         [b("➕ بفات شخصية (باسف / سكل / كونست)", "new", "kit")],
         [b("📋 اللي أضفته يدوي", "man")],
-        [b("🔄 تحديث بيانات المصدر", "upd"), b("🔗 مزامنة ساندوني", "sync")],
+        [b("🔄 تحديث بيانات المصدر", "upd"), b("🔗 مزامنة ساندروني", "sync")],
         [b("ℹ️ حالة البيانات", "info")],
         [InlineKeyboardButton("🔙 اللوحة", callback_data=f"pn:home:{owner}")],
     ])
@@ -4871,7 +4871,7 @@ async def data_button(q, ctx: ContextTypes.DEFAULT_TYPE, parts):
         await _dt_show(q, ctx, (
             f"ℹ️ حالة البيانات\n\n"
             f"• المصدر (genshin-db): {i['sets']} طقم، {i['weapons']} سلاح، آخر تحديث {age}\n"
-            f"• ساندوني: {g['count']} شخصية\n"
+            f"• ساندروني: {g['count']} شخصية\n"
             f"• مضاف يدوي: {len(buffs.MANUAL_SET_DB)} طقم، {len(buffs.MANUAL_WEAPONS)} سلاح، "
             f"{len(buffs.MANUAL_KITS)} شخصية، {len(buffs.STACK_OVERRIDES)} تعديل ستاكات\n"
             f"• ناقص حاليا: {len(_missing)}"), data_markup(owner))
@@ -5244,14 +5244,14 @@ async def _beta_prep():
     except RatingStageError:
         pass
     if not guide_link.snapshot_info()["count"]:
-        raise BetaErr("ربط بوت ساندوني ما اشتغل الحين، جرب بعد شوي.")
+        raise BetaErr("ربط بوت ساندروني ما اشتغل الحين، جرب بعد شوي.")
 
 
 async def eval_core(aid, avatar, cons=None, refine=None):
     char = guide_link.find(aid, char_name_en(aid))
     targets = guide_link.parse_targets(char) if char else []
     if not targets:
-        raise BetaErr(f"ما عندي ستات مطلوبة لـ{char_name(aid)} في ساندوني للحين.")
+        raise BetaErr(f"ما عندي ستات مطلوبة لـ{char_name(aid)} في ساندروني للحين.")
     fp = avatar.get("fightPropMap") or {}
     real_cons = len(avatar.get("talentIdList") or [])
     weapon, arts = split_equipment(avatar)
@@ -5287,7 +5287,10 @@ def _fmtv(stat, v):
 
 async def _beta_get_avatar(uid, aid):
     data = await _stage("enka", fetch_player(uid), 30)
-    return next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
+    av = next((a for a in (data.get("avatarInfoList") or []) if str(a.get("avatarId")) == str(aid)), None)
+    if av is not None:
+        av["_nick"] = (data.get("playerInfo") or {}).get("nickname") or ""  # اسم اللاعب داخل اللعبة (للمقارنة)
+    return av
 
 
 # ---------- 🔮 ماذا لو ----------
@@ -5345,6 +5348,51 @@ async def beta_compare_start(q, ctx, parts):
         "لازم تكون الشخصية ظاهرة في Profile حقه ومفعّل إظهار التفاصيل." + CANCEL_HINT)
 
 
+_CMP_LABEL = {"CR": "Crit Rate", "CD": "Crit DMG", "ER": "ER", "EM": "EM", "HEAL": "Heal %", "HP": "HP", "ATK": "ATK", "DEF": "DEF"}
+
+
+def _fit(name, w, suffix=""):
+    """يقص الاسم الطويل بنقاط (...) عشان يوسع العمود، والقصير يبقى كامل. الـsuffix (مثل R5 أو x4) دايم يبقى"""
+    name = (name or "-").strip()
+    avail = w - len(suffix)
+    if len(name) <= avail:
+        return name + suffix
+    return name[:max(avail - 3, 1)].rstrip() + "..." + suffix
+
+
+def _cmp_html(aid, a, b, nick_b):
+    """جدولين إنجليزي: (السلاح/الارتفاكت/الكونست/الدرجة) ثم الستات: أنت | الثاني | المطلوب"""
+    W, L = 13, 9
+
+    def row(lab, x, y):
+        return f"{lab.ljust(L)} {x.ljust(W)} {y.ljust(W)}".rstrip()
+
+    nick = _fit(re.sub(r"[^\x20-\x7e]", "", nick_b or "").strip() or "Them", W)
+    g = [row("", "You", nick)]
+    g.append(row("Weapon", _fit(a["wname"], W, f" R{a['refine']}" if a["has_weapon"] and a["wname"] else ""),
+                 _fit(b["wname"], W, f" R{b['refine']}" if b["has_weapon"] and b["wname"] else "")))
+    la = [_fit(n, W, f" x{c}") for n, c in a["sets"].items()] or ["-"]
+    lb = [_fit(n, W, f" x{c}") for n, c in b["sets"].items()] or ["-"]
+    for i in range(max(len(la), len(lb))):
+        g.append(row("Artifacts" if i == 0 else "", la[i] if i < len(la) else "", lb[i] if i < len(lb) else ""))
+    g.append(row("Const", f"C{a['cons']}", f"C{b['cons']}"))
+    g.append(row("Grade", f"{a['grade']} {a['overall']:.0f}%", f"{b['grade']} {b['overall']:.0f}%"))
+    st = [f"{'Stat'.ljust(L)} {'You':>8} {'Them':>8} {'Need':>8}"]
+    brow = {x["stat"]: x for x in b["rows"]}
+    for x in a["rows"]:
+        y = brow.get(x["stat"])
+        if not y:
+            continue
+        va, vb = x["actual"], y["actual"]
+        sa = guide_link.fmt(x["stat"], va) + ("*" if va > vb + 1e-9 else " ")
+        sb = guide_link.fmt(x["stat"], vb) + ("*" if vb > va + 1e-9 else " ")
+        st.append(f"{_CMP_LABEL.get(x['stat'], x['stat']).ljust(L)} {sa:>8} {sb:>8} {guide_link.fmt(x['stat'], x['lo']):>8}")
+    return (f"⚖️ <b>مقارنة بلد {html.escape(char_name(aid))}</b>\n"
+            f"<pre>{html.escape(chr(10).join(g))}</pre>\n"
+            f"<pre>{html.escape(chr(10).join(st))}</pre>\n"
+            "* = الأعلى. الأرقام تشمل البفات.")
+
+
 async def beta_compare_text(upd, ctx, st):
     m = upd.message
     text = (m.text or "").strip()
@@ -5393,24 +5441,7 @@ async def beta_compare_text(upd, ctx, st):
         except Exception:
             pass
 
-    def gear(x):
-        s = "، ".join(f"{en(n)} ×{c}" for n, c in x["sets"].items()) or "—"
-        return (en(x['wname']) if x['wname'] else '—') + (f" R{x['refine']}" if x["has_weapon"] else "") + f" | {s} | C{x['cons']}"
-
-    lines = [f"⚖️ مقارنة بلد {char_name(aid)}", "",
-             f"أنت: {a['grade']} ({a['overall']:.0f}%)", f"  {gear(a)}",
-             f"الثاني: {b['grade']} ({b['overall']:.0f}%)", f"  {gear(b)}", ""]
-    brow = {x["stat"]: x for x in b["rows"]}
-    for x in a["rows"]:
-        y = brow.get(x["stat"])
-        if not y:
-            continue
-        d = x["actual"] - y["actual"]
-        mark = "🟢" if d > 1e-9 else ("🔴" if d < -1e-9 else "⚪")
-        lines.append(f"{mark} {x['stat']}: أنت {_fmtv(x['stat'], x['actual'])} | الثاني {_fmtv(x['stat'], y['actual'])} "
-                     f"| المطلوب {_fmtv(x['stat'], x['lo'])}")
-    lines.append("\n🟢 أنت أعلى، 🔴 الثاني أعلى. الأرقام تشمل البفات.")
-    await m.reply_text("\n".join(lines))
+    await m.reply_text(_cmp_html(aid, a, b, other.get("_nick")), parse_mode="HTML")
 
 
 # ---------- 🏆 متصدرين القروب ----------
@@ -5543,7 +5574,7 @@ def gear_warn_text(res, name):
     checks = guide_link.check_gear(char, res["wname"], known, mains)
     warns = [c for c in checks if c[0] == "warn"]
     if not warns:
-        return f"🔧 {name}: ما لقيت قطع أو ستات رئيسي غلط حسب دليل ساندوني ✅"
+        return f"🔧 {name}: ما لقيت قطع أو ستات رئيسي غلط حسب دليل ساندروني ✅"
     notes = _guide_gear_notes(warns)
     return f"🔧 تحذيرات قطع {name}:\n\n" + "\n\n".join(f"{ic} {t}" for ic, t in notes)
 

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-جسر خفيف بين genshin-build-bot وبوت ساندوني (Sandrone-guide-bot).
+جسر خفيف بين genshin-build-bot وبوت ساندروني (Sandrone-guide-bot).
 
 الفكرة: ما في قاعدة بيانات مشتركة ولا استيراد كود من بعض.
-ساندوني يعرض نسخة JSON للقراءة فقط (/export/guide.json) وهذا الملف:
+ساندروني يعرض نسخة JSON للقراءة فقط (/export/guide.json) وهذا الملف:
   1) يسحبها كل فترة ويخزنها (في الذاكرة + نسخة احتياطية في قاعدة بوت البيلد نفسه)
   2) يحوّل "الستات المطلوبة" لأرقام
   3) يقارن ستات الشخصية الفعلية (من Enka) بالمطلوب ويطلع درجة
@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 GUIDE_URL = os.getenv("GUIDE_URL", "").strip()  # مثال: https://sandrone.onrender.com/export/guide.json
-GUIDE_KEY = os.getenv("GUIDE_KEY", "").strip()  # نفس EXPORT_KEY في بوت ساندوني
+GUIDE_KEY = os.getenv("GUIDE_KEY", "").strip()  # نفس EXPORT_KEY في بوت ساندروني
 GUIDE_TTL = int(os.getenv("GUIDE_TTL_MIN", "180") or 180) * 60  # كل 3 ساعات افتراضيا
 SETTING_KEY = "guide_snapshot"
 
@@ -73,7 +73,7 @@ def refresh_sync(save_cb=None, force=False):
     try:
         payload = _http_fetch()
         if not isinstance(payload, dict) or not payload.get("chars"):
-            return False, "ساندوني رجّع بيانات فاضية"
+            return False, "ساندروني رجّع بيانات فاضية"
         load_payload(payload)
         if save_cb:
             try:
@@ -86,7 +86,7 @@ def refresh_sync(save_cb=None, force=False):
 
 
 def restore_from_text(text):
-    """يحمّل النسخة الاحتياطية المخزنة (عند تشغيل البوت، أو لو ساندوني طافي)"""
+    """يحمّل النسخة الاحتياطية المخزنة (عند تشغيل البوت، أو لو ساندروني طافي)"""
     try:
         load_payload(json.loads(text), ts=0.0)  # ts=0 عشان أول طلب يحاول يحدّث
         return True
@@ -308,7 +308,7 @@ def evaluate_stats(fp, targets, buffs=None):
 
 
 # ----------------------------------------------------------------------
-# فحص السلاح والقطع (من قوائم ساندوني)
+# فحص السلاح والقطع (من قوائم ساندروني)
 # ----------------------------------------------------------------------
 _PROP_CAT = {
     "FIGHT_PROP_HP_PERCENT": "HP%", "FIGHT_PROP_ATTACK_PERCENT": "ATK%",
@@ -319,7 +319,7 @@ _PROP_CAT = {
 }
 for _p in ("FIRE", "WATER", "ELEC", "ICE", "WIND", "ROCK", "GRASS"):
     _PROP_CAT[f"FIGHT_PROP_{_p}_ADD_HURT"] = "ELEM"
-# اسم القطعة (بساندوني بالعربي) → نوع القطعة عند Enka
+# اسم القطعة (بساندروني بالعربي) → نوع القطعة عند Enka
 _SLOT_MAP = {"الساعة": "EQUIP_SHOES", "الكأس": "EQUIP_RING", "التاج": "EQUIP_DRESS"}
 _SLOT_EN = {"EQUIP_SHOES": "Sands", "EQUIP_RING": "Goblet", "EQUIP_DRESS": "Circlet"}
 

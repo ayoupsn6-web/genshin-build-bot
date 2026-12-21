@@ -305,6 +305,7 @@ def _match_stat(s, pat):
         rf"(?:gains?|obtains?|receives?)\s+(?:an?\s+)?{_NUM}\s*(?:bonus\s+)?(?:{pat})",  # gains 12% ATK
         rf"(?:{pat})\s*\+\s*{_NUM}",  # ATK +20%
         rf"(?:\band|,)\s+(?:an?\s+)?{_NUM}\s*(?:{pat})\s+(?:increase|bonus)",  # gains a 11% ATK increase and a 7% CRIT Rate increase
+        rf"(?:\band|,)\s+(?:{_UP}\s+)?(?:{pat})[^.%]{{0,20}}?\bby\s+{_NUM}",  # Increases ATK by 20% and CRIT DMG by 70%
     )
     for f in forms:
         for m in re.finditer(f, s, re.I):
@@ -347,6 +348,23 @@ def _max_stacks(sents, i):
     return 1
 
 
+_ST = r"(?:ATK|DEF|Max HP|HP|Elemental Mastery)"
+_DMG_SCALE = [re.compile(p, re.I) for p in (
+    # "DMG of X is increased by Arlecchino's ATK multiplied by 700%": مضاعف ضرر، مو زيادة ستات
+    rf"\bDMG\b[^.,;]{{0,80}}?\b(?:increased|boosted|enhanced|raised)\s+by\b[^.,;]*?\b{_ST}\b[^.,;]*",
+    rf"\b{_ST}\s+multiplied\s+by[^.,;]*",
+    rf"\b(?:deals?|dealing|inflicts?|equal to|equivalent to|additional|extra)\b[^.,;]{{0,60}}?\d+(?:\.\d+)?%\s+of\b[^.,;]{{0,30}}\b{_ST}\b[^.,;]*",
+    rf"\d+(?:\.\d+)?%\s+of\b[^.,;]{{0,25}}\b{_ST}\b[^.,;]{{0,30}}\b(?:as\s+)?(?:\w+\s+){{0,2}}DMG\b",
+)]
+
+
+def _strip_dmg(s):
+    """يشيل جمل الضرر (نسبة من الأتاك/HP كضربة) عشان ما تنحسب كأنها زيادة في ستات الشخصية"""
+    for p in _DMG_SCALE:
+        s = p.sub(" ", s)
+    return s
+
+
 def extract(text, src, kind):
     """
     يرجع بفات الشخصية نفسها من نص (الدايم والشرطي).
@@ -358,7 +376,7 @@ def extract(text, src, kind):
     for i, s in enumerate(sents):
         if _TEAM_EXCL.search(s):
             continue
-        ms = _scrub(s)
+        ms = _strip_dmg(_scrub(s))
         for stat, pat in _STATS:
             r = _match_stat(ms, pat)
             if not r:
@@ -370,6 +388,8 @@ def extract(text, src, kind):
                 continue
             if stat == "EM" and pct:
                 continue
+            if pct and stat in ("ATK", "HP", "DEF") and val > 250:
+                continue  # زيادة ستات فوق 250% مستحيلة: غالبا مضاعف ضرر ما انلقط
             stacks = _max_stacks(sents, i)
             if val < (0.5 if stacks > 1 else (2 if pct else 10)):  # أرقام صغيرة = شي ثانوي (إلا لو لها ستاكات)
                 continue
