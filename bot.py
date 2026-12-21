@@ -5351,7 +5351,7 @@ async def beta_compare_start(q, ctx, parts):
 _CMP_LABEL = {"CR": "Crit Rate", "CD": "Crit DMG", "ER": "ER", "EM": "EM", "HEAL": "Heal %", "HP": "HP", "ATK": "ATK", "DEF": "DEF"}
 
 
-def _fit(name, w, suffix=""):
+def _cmp_fit(name, w, suffix=""):
     """يقص الاسم الطويل بنقاط (...) عشان يوسع العمود، والقصير يبقى كامل. الـsuffix (مثل R5 أو x4) دايم يبقى"""
     name = (name or "-").strip()
     avail = w - len(suffix)
@@ -5367,12 +5367,12 @@ def _cmp_html(aid, a, b, nick_b):
     def row(lab, x, y):
         return f"{lab.ljust(L)} {x.ljust(W)} {y.ljust(W)}".rstrip()
 
-    nick = _fit(re.sub(r"[^\x20-\x7e]", "", nick_b or "").strip() or "Them", W)
+    nick = _cmp_fit(re.sub(r"[^\x20-\x7e]", "", nick_b or "").strip() or "Them", W)
     g = [row("", "You", nick)]
-    g.append(row("Weapon", _fit(a["wname"], W, f" R{a['refine']}" if a["has_weapon"] and a["wname"] else ""),
-                 _fit(b["wname"], W, f" R{b['refine']}" if b["has_weapon"] and b["wname"] else "")))
-    la = [_fit(n, W, f" x{c}") for n, c in a["sets"].items()] or ["-"]
-    lb = [_fit(n, W, f" x{c}") for n, c in b["sets"].items()] or ["-"]
+    g.append(row("Weapon", _cmp_fit(a["wname"], W, f" R{a['refine']}" if a["has_weapon"] and a["wname"] else ""),
+                 _cmp_fit(b["wname"], W, f" R{b['refine']}" if b["has_weapon"] and b["wname"] else "")))
+    la = [_cmp_fit(n, W, f" x{c}") for n, c in a["sets"].items()] or ["-"]
+    lb = [_cmp_fit(n, W, f" x{c}") for n, c in b["sets"].items()] or ["-"]
     for i in range(max(len(la), len(lb))):
         g.append(row("Artifacts" if i == 0 else "", la[i] if i < len(la) else "", lb[i] if i < len(lb) else ""))
     g.append(row("Const", f"C{a['cons']}", f"C{b['cons']}"))
