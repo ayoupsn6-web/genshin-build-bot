@@ -2679,13 +2679,23 @@ async def build_profile_image(p, uid, details=None):
         return img
 
     async def portrait(aid):
+        try:  # كارد واحد بطيء ما يطيح الصورة كلها
+            return await asyncio.wait_for(tile(aid), 12)
+        except Exception:
+            log.warning("portrait timeout/failed: %s", aid)
+            return None
+
+    async def tile(aid):
         c = _custom.get(str(aid)) or {}
         if c.get("splash"):  # الكارد اللي ضافه الأدمن له الأولوية
             try:
                 return await asyncio.to_thread(_custom_tile, c["splash"], c.get("bg"))
             except Exception:
                 log.warning("custom card failed: %s", aid, exc_info=True)
-        img = await fetch([u for u in card_url_candidates(aid) if "_Card" in u])
+        cards = [u for u in card_url_candidates(aid) if "_Card" in u]
+        img = await fetch(cards[:1])  # Enka أول (الأسرع)، وإذا ما فيه نجرب الباقي
+        if img is None:
+            img = await fetch(cards[1:])
         if img is not None:
             img.info["card"] = True
             return img
@@ -2755,9 +2765,17 @@ async def send_account(message, uid, owner_id):
 
     img, av = None, None
     try:
-        img, av = await asyncio.wait_for(build_profile_image(p, uid, data.get("avatarInfoList")), 40)
+        img, av = await asyncio.wait_for(build_profile_image(p, uid, data.get("avatarInfoList")), 75)
     except Exception:
         log.exception("profile card failed")
+        import traceback
+
+        for admin in ADMIN_IDS:  # السبب يوصلك بالخاص
+            try:
+                await message.get_bot().send_message(
+                    admin, "⚠️ فشلت صورة حسابي:\n" + traceback.format_exc()[-3500:])
+            except Exception:
+                pass
     if img:
         # الاسم/UID/AR/WL/البايو صارت داخل الصورة، فالكابشن يكفي منه آخر سطر
         caption = caption.rsplit("\n\n", 1)[1] if "\n\n" in caption else caption
