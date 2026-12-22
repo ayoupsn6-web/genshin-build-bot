@@ -5,8 +5,16 @@ import os
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_BOOK = os.path.join(_HERE, "assets", "book.png")
-_FONT = os.path.join(_HERE, "assets", "Poppins-Bold.ttf")
+
+
+def _asset(name):
+    """يدور الملف في assets وإذا ما فيه، جنب bot.py"""
+    path = os.path.join(_HERE, "assets", name)
+    return path if os.path.isfile(path) else os.path.join(_HERE, name)
+
+
+_BOOK = _asset("book.png")
+_FONT = _asset("Poppins-Bold.ttf")
 OX, OY = 246, 94  # إحداثيات الرسم محسوبة على الصورة الأصلية قبل القص
 
 CREAM = (240, 232, 215)
