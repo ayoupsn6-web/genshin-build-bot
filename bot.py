@@ -4,6 +4,7 @@ import asyncio
 import base64
 import concurrent.futures
 import html
+import gzip
 import io
 import json
 import logging
@@ -139,6 +140,8 @@ def db_all(sql, params=()):
         conn.close()
 
 
+_DB_TABLES = ("bindings", "accounts", "custom_chars", "replies", "seen_chars", "bot_groups", "bot_settings")
+
 def init_db():
     db_run(
         "CREATE TABLE IF NOT EXISTS bindings ("
@@ -172,8 +175,11 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS bot_groups ("
         "chat_id TEXT PRIMARY KEY, title TEXT, enabled INTEGER NOT NULL DEFAULT 0)"
     )
-    migrate_bindings()
     db_run("CREATE TABLE IF NOT EXISTS bot_settings (k TEXT PRIMARY KEY, v TEXT)")
+    if USE_PG:  # Supabase: يقفل الجداول عن الـ API العام، والبوت ما يتأثر
+        for t in _DB_TABLES:
+            db_run(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
+    migrate_bindings()
     load_settings()
     load_custom()
     load_replies()
@@ -2130,6 +2136,9 @@ async def admin_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
 
     step = st["step"]
+    if step == "restore_db":
+        await restore_upload(upd, ctx)
+        raise ApplicationHandlerStop
     if step == "img_up":
         await image_upload(upd, ctx, st)
         raise ApplicationHandlerStop
@@ -3945,7 +3954,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "nc": 3, "ncs": 3, "img": 4, "imgl": 2}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "nc": 3, "ncs": 3, "img": 4, "imgl": 2, "bk": 3}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -4097,6 +4106,19 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- إضافة نيم كارد ناقص (للأدمن) ----
+    if kind == "bk":
+        if q.from_user.id not in ADMIN_IDS:
+            await q.answer("للأدمن فقط.", show_alert=True)
+            return
+        if parts[1] == "now":
+            await q.answer("⏳ أجهز النسخة...")
+            if not await send_backup(ctx.bot):
+                await ctx.bot.send_message(q.message.chat_id, "ما قدرت أرسل النسخة، جرب مرة ثانية.")
+        else:
+            await q.answer()
+            ctx.user_data["flow"] = {"step": "restore_db"}
+            await ctx.bot.send_message(q.message.chat_id, "♻️ أرسل ملف النسخة full_backup...json.gz" + CANCEL_HINT)
+        return
     if kind in ("img", "imgl"):
         if q.from_user.id not in ADMIN_IDS:
             await q.answer("للأدمن فقط.", show_alert=True)
@@ -4645,6 +4667,8 @@ def panel_markup(owner):
             [InlineKeyboardButton(f"📦 البيانات والبفات  (⚠️ {len(_missing)})", callback_data=f"dt:home:0:{owner}")],
             [InlineKeyboardButton("🧪 تجربة (إضافات جديدة)", callback_data=f"bt:home:0:{owner}")],
             [InlineKeyboardButton(f"🖼 الصور الناقصة ({len(_missing_images())})", callback_data=f"imgl:{owner}")],
+            [InlineKeyboardButton("💾 نسخة الحين", callback_data=f"bk:now:{owner}"),
+             InlineKeyboardButton("♻️ استرجاع", callback_data=f"bk:res:{owner}")],
             [InlineKeyboardButton("👥 الجروبات", callback_data="gp:list")],
         ]
     )
@@ -5125,6 +5149,138 @@ async def newchar_loop(app):
         await asyncio.sleep(max(5, NEWCHAR_CHECK_MIN) * 60)
 
 
+# ----------------------------------------------------------------------
+# نسخة احتياطية كاملة كل 12 ساعة + استرجاعها
+# ----------------------------------------------------------------------
+BACKUP_HOURS = 12
+_DB_KEYS = {"bindings": ("user_id",), "accounts": ("user_id", "uid"), "custom_chars": ("avatar_id",),
+            "replies": ("word",), "seen_chars": ("avatar_id",), "bot_groups": ("chat_id",), "bot_settings": ("k",)}
+
+
+def _backup_skip(k):
+    """أشياء يرجع البوت يحمّلها لحاله، أو خاصة بالنسخ نفسه"""
+    return k.startswith("backup_") or k in ("gamedata_snapshot", guide_link.SETTING_KEY)
+
+
+def build_backup():
+    """يرجع (محتوى الملف المضغوط، عدد الصفوف، الحجم قبل الضغط)"""
+    tables, conn = {}, _connect()
+    try:
+        for t in _DB_TABLES:
+            cur = conn.cursor()
+            cur.execute(f"SELECT * FROM {t}")
+            cols = [c[0] for c in cur.description]
+            rows = [list(r) for r in cur.fetchall()]
+            if t == "bot_settings":
+                rows = [r for r in rows if not _backup_skip(r[0])]
+            rows = [[{"b64": base64.b64encode(bytes(v)).decode("ascii")}
+                     if isinstance(v, (bytes, memoryview)) else v for v in r] for r in rows]
+            tables[t] = {"cols": cols, "rows": rows}
+    finally:
+        conn.close()
+    raw = json.dumps({"full_backup": 1, "ts": int(time.time()), "tables": tables}, ensure_ascii=False).encode("utf-8")
+    return gzip.compress(raw), sum(len(t["rows"]) for t in tables.values()), len(raw)
+
+
+async def send_backup(bot):
+    data, count, size = await asyncio.to_thread(build_backup)
+    name = time.strftime("full_backup_%Y-%m-%d_%H-%M.json.gz", time.gmtime(time.time() + 3 * 3600))
+    sent_any = False
+    for admin in ADMIN_IDS:
+        try:
+            old = json.loads(_settings.get(f"backup_last_{admin}") or "{}")
+            # إذا النسخة الجديدة أصغر بكثير، يمكن ضاع شي: ما نمسح القديمة
+            shrunk = bool(old) and size < old.get("size", 0) * 0.7
+            caption = f"💾 نسخة احتياطية كاملة ({count} سجل)"
+            if shrunk:
+                caption += "\n⚠️ أصغر بكثير من اللي قبلها، ما مسحت القديمة. احتفظ فيها!"
+            if len(data) > 19 * 1024 * 1024:
+                caption += "\n⚠️ الملف أكبر من 19 ميجا، البوت ما يقدر يسترجعه. بلغني."
+            msg = await bot.send_document(admin, document=io.BytesIO(data), filename=name, caption=caption)
+            sent_any = True
+            await asyncio.to_thread(set_setting, f"backup_last_{admin}",
+                                    json.dumps({"id": msg.message_id, "size": size}))
+            if old.get("id") and not shrunk:
+                try:  # القديمة تنمسح بعد ما توصل الجديدة بس
+                    await bot.delete_message(admin, old["id"])
+                except Exception:
+                    log.warning("old backup not deleted", exc_info=True)
+        except Exception:
+            log.exception("backup send failed")
+    if sent_any:
+        await asyncio.to_thread(set_setting, "backup_ts", str(int(time.time())))
+    return sent_any
+
+
+async def backup_loop(app):
+    await asyncio.sleep(60)
+    while True:
+        try:
+            if time.time() - int(_settings.get("backup_ts") or 0) >= BACKUP_HOURS * 3600:
+                await send_backup(app.bot)
+        except Exception:
+            log.exception("backup loop")
+        await asyncio.sleep(600)
+
+
+def restore_backup(raw):
+    """يضيف محتوى النسخة للقاعدة (اللي له نفس المفتاح يتحدث، وما ينمسح شي)"""
+    data = json.loads(gzip.decompress(raw))
+    assert data.get("full_backup") == 1
+    n, conn = 0, _connect()
+    try:
+        cur = conn.cursor()
+        for t, keys in _DB_KEYS.items():
+            tb = data["tables"].get(t)
+            if not tb:
+                continue
+            cur.execute(f"SELECT * FROM {t} LIMIT 0")
+            known = [c[0] for c in cur.description]
+            cols = tb["cols"]
+            assert all(c in known for c in cols)
+            upd = ", ".join(f"{c} = excluded.{c}" for c in cols if c not in keys)
+            sql = (f"INSERT INTO {t} ({', '.join(cols)}) VALUES ({', '.join([PH] * len(cols))}) "
+                   f"ON CONFLICT ({', '.join(keys)}) " + (f"DO UPDATE SET {upd}" if upd else "DO NOTHING"))
+            for r in tb["rows"]:
+                cur.execute(sql, [base64.b64decode(v["b64"]) if isinstance(v, dict) else v for v in r])
+                n += 1
+        if not USE_PG:
+            conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
+def reload_all():
+    load_settings()
+    load_custom()
+    load_replies()
+    _grp_cache.clear()
+    for cid, en_ in db_all("SELECT chat_id, enabled FROM bot_groups"):
+        _grp_cache[str(cid)] = int(en_ or 0)
+    _load_kits()
+    _load_data()
+    _load_beta()
+    _cards_cache.clear()
+
+
+async def restore_upload(upd, ctx):
+    m = upd.message
+    if not m.document:
+        await m.reply_text("أرسل ملف النسخة full_backup...json.gz" + CANCEL_HINT)
+        return
+    try:
+        f = await m.document.get_file()
+        n = await asyncio.to_thread(restore_backup, bytes(await f.download_as_bytearray()))
+        await asyncio.to_thread(reload_all)
+    except Exception:
+        log.exception("restore failed")
+        await m.reply_text("ما قدرت أسترجع الملف. تأكد إنه ملف full_backup من البوت." + CANCEL_HINT)
+        return
+    ctx.user_data.pop("flow", None)
+    await m.reply_text(f"تم الاسترجاع ✅ ({n} سجل)")
+
+
 async def post_init(app):
     _BOT[0] = app.bot
     app.bot_data["newchar_task"] = asyncio.create_task(newchar_loop(app))
@@ -5132,6 +5288,7 @@ async def post_init(app):
     _load_data()
     _load_beta()
     app.bot_data["gamedata_task"] = asyncio.create_task(gamedata_loop())
+    app.bot_data["backup_task"] = asyncio.create_task(backup_loop(app))
     try:
         user_cmds = [BotCommand("start", "القائمة الرئيسية"), BotCommand("myaccount", "حسابي وبيلداتي"),
                      BotCommand("help", "المساعدة")]
