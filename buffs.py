@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 GDB = "https://raw.githubusercontent.com/theBowja/genshin-db/main/src/data/English/"
+GDB_INDEX = "https://raw.githubusercontent.com/theBowja/genshin-db/main/src/data/index/English/"
 GDB_API = "https://api.github.com/repos/theBowja/genshin-db/contents/src/data/English/"
 UA = "genshin-build-bot/buffs"
 TTL_OK, TTL_MISS = 6 * 3600, 300
@@ -64,8 +65,12 @@ def _keys(kind):
     if t and time.time() - t[0] < TTL_OK:
         return t[1]
     keys = None
+    try:  # ملف فهرس عادي من raw: ما عليه ريت ليمت api.github.com
+        keys = list(_get(f"{GDB_INDEX}{kind}.json", 20)["namemap"])
+    except Exception:
+        keys = None
     try:
-        keys = [x["name"][:-5] for x in _get(GDB_API + kind) if x["name"].endswith(".json")]
+        keys = keys or [x["name"][:-5] for x in _get(GDB_API + kind) if x["name"].endswith(".json")]
     except Exception:
         # api.github.com بدون توكن له ريت ليمت (60 طلب/ساعة لكل IP، وسيرفرات Render مشتركة): نجرب jsDelivr
         try:
