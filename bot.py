@@ -670,6 +670,10 @@ async def fetch_player(uid):
     if r.status_code != 200:
         raise EnkaError(r.status_code)
     data = r.json()
+    info = data.get("playerInfo") or {}
+    for key in ("nickname", "signature"):
+        if info.get(key):
+            info[key] = fix_name(info[key])
     _profile_cache[uid] = (time.time(), data)
     if len(_profile_cache) > 200:
         for k in sorted(_profile_cache, key=lambda x: _profile_cache[x][0])[:100]:
@@ -1908,6 +1912,8 @@ async def _generate_own(uid, aid):
     )
     if portrait is None and not custom_splash:  # شخصية جديدة: نجرب مصادر إضافية للكارد
         portrait, _ = await _fetch_first_url(card_url_candidates(aid))
+    if weapon:
+        asyncio.create_task(_report_weapon(uid, weapon, rest[0]))
     bg = (_custom.get(str(aid)) or {}).get("bg")
     imgs = [portrait] + list(rest)
     if custom_splash:
@@ -2451,6 +2457,56 @@ def _shape_text(text):
     return "".join(reversed(units))
 
 
+_PRES_RE = re.compile("[\ufb50-\ufdff\ufe70-\ufefc]")
+_BIDI_CTRL_RE = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _flip_arabic(text):
+    """يقلب ترتيب العربي المكتوب معكوس، ويخلي الإنجليزي والأرقام مثل ما هي"""
+    def clusters(part):
+        out = []
+        for ch in part.translate(_MIRROR):
+            if out and unicodedata.combining(ch):
+                out[-1] += ch
+            else:
+                out.append(ch)
+        return out
+
+    first = next((c for c in text if unicodedata.bidirectional(c) in ("L", "R", "AL")), "")
+    if first and unicodedata.bidirectional(first) == "L":  # أساسه إنجليزي: نقلب المقاطع العربية بس
+        run = "[\u0600-\u06ff\ufb50-\ufdff\ufe70-\ufefc]+"
+        return re.sub("%s(?: +%s)*" % (run, run), lambda m: "".join(reversed(clusters(m.group()))), text)
+    units, pos = [], 0
+    for m in _LTR_RE.finditer(text):
+        units += clusters(text[pos:m.start()])
+        units.append(m.group())
+        pos = m.end()
+    units += clusters(text[pos:])
+    return "".join(reversed(units))
+
+
+def fix_name(text):
+    """يرجع الاسم العربي بترتيبه الطبيعي إذا صاحبه كاتبه مقلوب (عشان يطلع صح داخل اللعبة)"""
+    if not isinstance(text, str) or not _AR_RE.search(text):
+        return text
+    text = _BIDI_CTRL_RE.sub("", text)
+    if _PRES_RE.search(text):
+        # الكلمة المقلوبة تبدأ بشكل "آخر الكلمة" وتنتهي بشكل "أول الكلمة"
+        score = 0
+        for word in text.split():
+            forms = [unicodedata.decomposition(c).split(" ")[0] for c in word if _PRES_RE.match(c)]
+            if forms:
+                score += (forms[0] == "<final>") + (forms[-1] == "<initial>")
+                score -= (forms[0] == "<initial>") + (forms[-1] == "<final>")
+        if score >= 0:
+            text = _flip_arabic(text)
+        return unicodedata.normalize("NFKC", text)
+    # حروف عادية: ما فيه كلمة عربية تبدأ بـ ة أو ى، فوجودها يعني إنه مقلوب
+    if any(w[0] in "\u0629\u0649" for w in text.split()):
+        return _flip_arabic(text)
+    return text
+
+
 def _fit(draw, text, weight, size, max_w, min_size=24):
     """يصغر الخط لين يركب في العرض، وإذا ما ركب يقص بنقاط"""
     shaped = _shape_text(text)
@@ -2691,7 +2747,8 @@ async def _report_missing(p, uid, what):
         if add_card:
             rows = [[InlineKeyboardButton("🔗 صفحة النيم كارد", url=f"https://gi.yatta.moe/en/archive/namecard/{nid}")],
                     [InlineKeyboardButton("🔗 كل النيم كاردات", url="https://genshin-impact.fandom.com/wiki/Namecard")],
-                    [InlineKeyboardButton("➕ أضف النيم كارد", callback_data=f"nc:{nid}:{admin}")]]
+                    [InlineKeyboardButton("💾 احفظ النيم كارد", callback_data=f"ncs:{nid}:{admin}")],
+                    [InlineKeyboardButton("📤 أرسل صورة أو رابط", callback_data=f"nc:{nid}:{admin}")]]
             markup = InlineKeyboardMarkup(rows)
         try:
             await bot.send_message(admin, text[:4000], reply_markup=markup)
@@ -2729,12 +2786,16 @@ async def namecard_upload(upd, ctx, st):
     m = upd.message
     doc = m.document if m.document and (m.document.mime_type or "").startswith("image/") else None
     pic = doc or (m.photo[-1] if m.photo else None)
-    if not pic:
-        await m.reply_text("أرسل صورة النيم كارد (صورة أو ملف)." + CANCEL_HINT)
+    link = (m.text or "").strip()
+    if not pic and not link.lower().startswith(("http://", "https://")):
+        await m.reply_text("أرسل صورة النيم كارد (صورة أو ملف) أو رابط الصورة المباشر." + CANCEL_HINT)
         return
     try:
-        f = await pic.get_file()
-        raw = bytes(await f.download_as_bytearray())
+        if pic:
+            f = await pic.get_file()
+            raw = bytes(await f.download_as_bytearray())
+        else:
+            raw = (await download(link)) or b""
         data = await asyncio.to_thread(_shrink_card, raw)
         await asyncio.to_thread(set_setting, f"namecard_img_{st['nid']}", data)
     except Exception:
@@ -2743,6 +2804,57 @@ async def namecard_upload(upd, ctx, st):
         return
     ctx.user_data.pop("flow", None)
     await m.reply_text(f"تم حفظ النيم كارد {st['nid']} ✅\nاكتب  حسابي  وبيطلع.")
+
+
+async def namecard_autosave(q, ctx, nid):
+    """زر الحفظ: يدور الصورة في كل المصادر ويحفظها، وإذا ما لقاها يطلبها منك"""
+    chat_id = q.message.chat_id
+    await load_store(force=True)
+    urls = namecard_candidates({"nameCardId": nid})
+    urls += _urls_for_names(await _namecard_names_from_gdb(nid))
+    img, raw = await _fetch_first_url(list(dict.fromkeys(urls))[:14])
+    if img is not None:
+        try:
+            data = await asyncio.to_thread(_shrink_card, raw)
+            await asyncio.to_thread(set_setting, f"namecard_img_{nid}", data)
+            await ctx.bot.send_photo(chat_id, photo=base64.b64decode(data),
+                                     caption=f"تم حفظ النيم كارد {nid} ✅")
+            return
+        except Exception:
+            log.exception("namecard autosave failed")
+    ctx.user_data["flow"] = {"step": "nc_img", "nid": nid}
+    await ctx.bot.send_message(
+        chat_id, f"ما لقيت صورة النيم كارد {nid} تلقائياً.\nافتح صفحته من الزر، وأرسل لي الصورة أو رابطها المباشر." + CANCEL_HINT)
+
+
+async def _report_weapon(uid, weapon, weapon_img):
+    """يرسل للأدمن رابط السلاح إذا اسمه أو صورته ما طلعت (مرة كل 6 ساعات لكل سلاح)"""
+    wid = str(weapon.get("itemId") or "")
+    name = weapon_name(weapon)
+    no_name = name.startswith("Weapon ")
+    bot = _BOT[0]
+    if not bot or not wid.isdigit() or not (no_name or weapon_img is None):
+        return
+    key = ("weapon", wid)
+    if time.time() - _diag_sent.get(key, 0) < 6 * 3600:
+        return
+    _diag_sent[key] = time.time()
+    what = " و".join(x for x, bad in (("اسمه", no_name), ("صورته", weapon_img is None)) if bad)
+    text = f"⚠️ سلاح ما طلع {what}\nالسلاح: {name}\nرقمه: {wid}\nالحساب: {uid}"
+    if no_name:
+        missing_note("weapon", wid, name)
+        await _persist("missing_log", _missing)
+    for admin in ADMIN_IDS:
+        rows = [_weapon_links("" if no_name else name, wid)]
+        icon = (weapon.get("flat") or {}).get("icon")
+        if icon:
+            rows.append([InlineKeyboardButton("🖼 رابط الصورة", url=ENKA_UI.format(icon=icon))])
+        if no_name:
+            rows.append([InlineKeyboardButton("➕ أضفه الحين", callback_data=f"dt:miss:0:{admin}")])
+        try:
+            await bot.send_message(admin, text, reply_markup=InlineKeyboardMarkup(rows))
+        except Exception:
+            log.warning("weapon report failed", exc_info=True)
 
 
 def _book_info(p, uid, details):
@@ -3679,7 +3791,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "nc": 3}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "nc": 3, "ncs": 3}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3831,6 +3943,13 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- إضافة نيم كارد ناقص (للأدمن) ----
+    if kind == "ncs":
+        if q.from_user.id not in ADMIN_IDS or not parts[1].isdigit():
+            await q.answer("للأدمن فقط.", show_alert=True)
+            return
+        await q.answer("⏳ جاري الحفظ...")
+        await namecard_autosave(q, ctx, parts[1])
+        return
     if kind == "nc":
         if q.from_user.id not in ADMIN_IDS or not parts[1].isdigit():
             await q.answer("للأدمن فقط.", show_alert=True)
@@ -4966,7 +5085,7 @@ def _weapon_links(name="", wid=None):
         page = urllib.parse.quote(name.replace(" ", "_"))
         return [InlineKeyboardButton(f"🔗 {name[:40]}", url=f"https://genshin-impact.fandom.com/wiki/{page}")]
     if str(wid or "").isdigit():
-        return [InlineKeyboardButton(f"🔗 سلاح {wid}", url=f"https://www.icy-veins.com/genshin-impact/weapons/{wid}"),
+        return [InlineKeyboardButton(f"🔗 سلاح {wid}", url=f"https://gi.yatta.moe/en/archive/weapon/{wid}"),
                 InlineKeyboardButton("🔗 مصدر ثاني", url=f"https://gensh.honeyhunterworld.com/i_n{wid}/?lang=EN")]
     return []
 
