@@ -73,7 +73,7 @@ NAMECARDS_URL = STORE_BASE + "namecards.json"
 # مصادر إضافية لقائمة الأفاتارات (تنحدث أسرع من Enka). إذا واحد وقف يكمل الباقي.
 PFPS_EXTRA_URLS = [
     "https://gitlab.com/Dimbreath/AnimeGameData/-/raw/master/ExcelBinOutput/ProfilePictureExcelConfigData.json",
-    "https://raw.githubusercontent.com/DGP-Studio/Snap.Metadata/main/Genshin/EN/ProfilePicture.json",
+    "https://raw.githubusercontent.com/DimbreathBot/AnimeGameData/main/ExcelBinOutput/ProfilePictureExcelConfigData.json",
 ]
 WEAPONS_URL = "https://gi.yatta.moe/api/v2/en/weapon"
 USER_AGENT = "genshin-build-telegram-bot/1.0"
@@ -822,14 +822,16 @@ async def _fetch_icons(icons):
         async def one(icon):
             if not icon:
                 return None
-            for attempt in range(3):
-                try:
-                    r = await client.get(ENKA_UI.format(icon=icon))
-                    if r.status_code == 200 and r.content:
-                        return Image.open(io.BytesIO(r.content)).convert("RGBA")
-                except Exception:
-                    log.warning("icon failed (try %s): %s", attempt + 1, icon)
-                await asyncio.sleep(1 + attempt)
+            urls = [ENKA_UI.format(icon=icon)] + [h.format(n=icon) for h in EXTRA_CARD_HOSTS]
+            for attempt in range(2):
+                for u in urls:
+                    try:
+                        r = await client.get(u, timeout=10)
+                        if r.status_code == 200 and r.content:
+                            return Image.open(io.BytesIO(r.content)).convert("RGBA")
+                    except Exception:
+                        log.warning("icon failed (try %s): %s", attempt + 1, u)
+                await asyncio.sleep(1)
             return None
 
         return await asyncio.gather(*[one(i) for i in icons])
@@ -837,7 +839,7 @@ async def _fetch_icons(icons):
 
 EXTRA_CARD_HOSTS = (
     "https://gi.yatta.moe/assets/UI/{n}.png",
-    "https://api.hakush.in/gi/UI/{n}.webp",
+    "https://static.nanoka.cc/assets/gi/{n}.webp",
 )
 
 
@@ -1912,8 +1914,22 @@ async def _generate_own(uid, aid):
     )
     if portrait is None and not custom_splash:  # شخصية جديدة: نجرب مصادر إضافية للكارد
         portrait, _ = await _fetch_first_url(card_url_candidates(aid))
+    rest = list(rest)
+    for i, item in enumerate([weapon] + list(arts)):
+        if not item:
+            continue
+        kind = "wp" if i == 0 else "art"
+        icon = (item.get("flat") or {}).get("icon") or ""
+        key = str(item.get("itemId") or "") if i == 0 else icon
+        if not key:
+            continue
+        saved = saved_img(kind, key)
+        if saved is not None:
+            rest[i] = saved
+        elif rest[i] is None:
+            asyncio.create_task(report_image(kind, key, uid, icon))
     if weapon:
-        asyncio.create_task(_report_weapon(uid, weapon, rest[0]))
+        asyncio.create_task(_report_weapon(uid, weapon))
     bg = (_custom.get(str(aid)) or {}).get("bg")
     imgs = [portrait] + list(rest)
     if custom_splash:
@@ -2114,6 +2130,9 @@ async def admin_flow(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
 
     step = st["step"]
+    if step == "img_up":
+        await image_upload(upd, ctx, st)
+        raise ApplicationHandlerStop
     if step == "nc_img":
         await namecard_upload(upd, ctx, st)
         raise ApplicationHandlerStop
@@ -2299,6 +2318,8 @@ def pfp_candidates(player):
         ic = ((_store.get("pfps") or {}).get(str(pp["id"])) or {}).get("iconPath")
         if ic:
             icons.append(ic)
+            if ic.endswith("_Circle"):  # احتياط: نفس الأيقونة بدون الدائرة
+                icons.append(ic[: -len("_Circle")])
         # تشويفة للأفاتارات اللي رقمها هو رقم الشخصية نفسه
         icons += _icon_bases(pp["id"])
     if "avatarId" in pp:
@@ -2802,6 +2823,7 @@ async def namecard_upload(upd, ctx, st):
         log.exception("namecard upload failed")
         await m.reply_text("ما قدرت أحفظ الصورة، جرب مرة ثانية." + CANCEL_HINT)
         return
+    await forget_missing_image("nc", st["nid"])
     ctx.user_data.pop("flow", None)
     await m.reply_text(f"تم حفظ النيم كارد {st['nid']} ✅\nاكتب  حسابي  وبيطلع.")
 
@@ -2817,6 +2839,7 @@ async def namecard_autosave(q, ctx, nid):
         try:
             data = await asyncio.to_thread(_shrink_card, raw)
             await asyncio.to_thread(set_setting, f"namecard_img_{nid}", data)
+            await forget_missing_image("nc", nid)
             await ctx.bot.send_photo(chat_id, photo=base64.b64decode(data),
                                      caption=f"تم حفظ النيم كارد {nid} ✅")
             return
@@ -2827,32 +2850,152 @@ async def namecard_autosave(q, ctx, nid):
         chat_id, f"ما لقيت صورة النيم كارد {nid} تلقائياً.\nافتح صفحته من الزر، وأرسل لي الصورة أو رابطها المباشر." + CANCEL_HINT)
 
 
-async def _report_weapon(uid, weapon, weapon_img):
-    """يرسل للأدمن رابط السلاح إذا اسمه أو صورته ما طلعت (مرة كل 6 ساعات لكل سلاح)"""
+_IMG_KINDS = {"nc": "نيم كارد", "pfp": "أفاتار", "wp": "سلاح", "art": "أرتفاكت"}
+_IMG_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,40}$")
+
+
+def _missing_images():
+    try:
+        return json.loads(_settings.get("missing_images") or "{}")
+    except Exception:
+        return {}
+
+
+def saved_img(kind, key):
+    """الصورة اللي أضافها الأدمن يدوي (أو None)"""
+    from PIL import Image
+
+    data = _settings.get(f"img_{kind}_{key}")
+    if not data:
+        return None
+    try:
+        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGBA")
+    except Exception:
+        log.warning("saved image unreadable: %s %s", kind, key, exc_info=True)
+        return None
+
+
+def _image_markup(kind, key, icon, admin):
+    rows = []
+    if icon:
+        rows.append([InlineKeyboardButton("🔗 " + name, url=tpl.format(n=icon)) for name, tpl in (
+            ("Enka", "https://enka.network/ui/{n}.png"),
+            ("Yatta", EXTRA_CARD_HOSTS[0]),
+            ("Nanoka", EXTRA_CARD_HOSTS[1]))])
+    page = {
+        "nc": f"https://gi.yatta.moe/en/archive/namecard/{key}",
+        "wp": f"https://gi.yatta.moe/en/archive/weapon/{key}",
+        "pfp": "https://genshin-impact.fandom.com/wiki/Profile_Picture",
+        "art": "https://genshin-impact.fandom.com/wiki/Artifact/Sets",
+    }[kind]
+    rows.append([InlineKeyboardButton("🌐 صفحة البحث", url=page)])
+    if kind == "nc":
+        rows.append([InlineKeyboardButton("💾 احفظ النيم كارد", callback_data=f"ncs:{key}:{admin}")])
+    rows.append([InlineKeyboardButton("➕ أضف الصورة", callback_data=f"img:{kind}:{key}:{admin}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def note_missing_image(kind, key, icon="", uid=""):
+    items = _missing_images()
+    k = f"{kind}:{key}"
+    if k not in items:
+        items[k] = {"icon": icon, "uid": uid}
+        await _persist("missing_images", items)
+
+
+async def forget_missing_image(kind, key):
+    items = _missing_images()
+    if items.pop(f"{kind}:{key}", None) is not None:
+        await _persist("missing_images", items)
+
+
+async def report_image(kind, key, uid, icon=""):
+    """يسجل الصورة الناقصة ويرسل للأدمن روابطها وزر الإضافة (مرة كل 6 ساعات)"""
+    key = str(key)
+    if not _IMG_KEY_RE.match(key):
+        return
+    try:
+        await note_missing_image(kind, key, icon, uid)
+    except Exception:
+        log.warning("missing image not saved", exc_info=True)
+    stamp = ("img", kind, key)
+    bot = _BOT[0]
+    if not bot or time.time() - _diag_sent.get(stamp, 0) < 6 * 3600:
+        return
+    _diag_sent[stamp] = time.time()
+    text = f"⚠️ صورة ناقصة: {_IMG_KINDS[kind]}\nالرقم: {key}\nالحساب: {uid}"
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text, reply_markup=_image_markup(kind, key, icon, admin))
+        except Exception:
+            log.warning("image report failed", exc_info=True)
+
+
+async def image_upload(upd, ctx, st):
+    """يستقبل الصورة (ملف أو صورة أو رابط) ويحفظها"""
+    from PIL import Image
+
+    m = upd.message
+    doc = m.document if m.document and (m.document.mime_type or "").startswith("image/") else None
+    pic = doc or (m.photo[-1] if m.photo else None)
+    link = (m.text or "").strip()
+    if not pic and not link.lower().startswith(("http://", "https://")):
+        await m.reply_text("أرسل الصورة (الأفضل كملف) أو رابطها المباشر." + CANCEL_HINT)
+        return
+    try:
+        if pic:
+            f = await pic.get_file()
+            raw = bytes(await f.download_as_bytearray())
+        else:
+            raw = (await download(link)) or b""
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        img.thumbnail((512, 512))
+        buf = io.BytesIO()
+        img.save(buf, "PNG", optimize=True)
+        data = base64.b64encode(buf.getvalue()).decode("ascii")
+        await asyncio.to_thread(set_setting, f"img_{st['kind']}_{st['key']}", data)
+    except Exception:
+        log.exception("image upload failed")
+        await m.reply_text("ما قدرت أقرأ الصورة. إذا أرسلت رابط تأكد إنه رابط الصورة نفسها." + CANCEL_HINT)
+        return
+    await forget_missing_image(st["kind"], st["key"])
+    _cards_cache.clear()
+    ctx.user_data.pop("flow", None)
+    await m.reply_text(f"تم حفظ صورة {_IMG_KINDS[st['kind']]} ✅")
+
+
+async def show_missing_images(bot, chat_id, owner):
+    items = _missing_images()
+    if not items:
+        await bot.send_message(chat_id, "ما فيه صور ناقصة ✅")
+        return
+    rows = []
+    for k, v in list(items.items())[-30:]:
+        kind, key = k.split(":", 1)
+        rows.append([InlineKeyboardButton(f"{_IMG_KINDS.get(kind, kind)} • {key}",
+                                          callback_data=f"img:{kind}:{key}:{owner}")])
+    await bot.send_message(chat_id, "🖼 الصور الناقصة، اضغط على وحدة:",
+                           reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _report_weapon(uid, weapon):
+    """سلاح اسمه ما وصل: يرسل للأدمن رابطه عشان يضيفه"""
     wid = str(weapon.get("itemId") or "")
     name = weapon_name(weapon)
-    no_name = name.startswith("Weapon ")
     bot = _BOT[0]
-    if not bot or not wid.isdigit() or not (no_name or weapon_img is None):
+    if not bot or not wid.isdigit() or not name.startswith("Weapon "):
         return
     key = ("weapon", wid)
     if time.time() - _diag_sent.get(key, 0) < 6 * 3600:
         return
     _diag_sent[key] = time.time()
-    what = " و".join(x for x, bad in (("اسمه", no_name), ("صورته", weapon_img is None)) if bad)
-    text = f"⚠️ سلاح ما طلع {what}\nالسلاح: {name}\nرقمه: {wid}\nالحساب: {uid}"
-    if no_name:
-        missing_note("weapon", wid, name)
-        await _persist("missing_log", _missing)
+    missing_note("weapon", wid, name)
+    await _persist("missing_log", _missing)
     for admin in ADMIN_IDS:
-        rows = [_weapon_links("" if no_name else name, wid)]
-        icon = (weapon.get("flat") or {}).get("icon")
-        if icon:
-            rows.append([InlineKeyboardButton("🖼 رابط الصورة", url=ENKA_UI.format(icon=icon))])
-        if no_name:
-            rows.append([InlineKeyboardButton("➕ أضفه الحين", callback_data=f"dt:miss:0:{admin}")])
+        rows = [_weapon_links("", wid), [InlineKeyboardButton("➕ أضفه الحين", callback_data=f"dt:miss:0:{admin}")]]
         try:
-            await bot.send_message(admin, text, reply_markup=InlineKeyboardMarkup(rows))
+            await bot.send_message(admin, f"⚠️ سلاح اسمه ما طلع\nرقمه: {wid}\nالحساب: {uid}",
+                                   reply_markup=InlineKeyboardMarkup(rows))
         except Exception:
             log.warning("weapon report failed", exc_info=True)
 
@@ -2978,16 +3121,27 @@ async def build_profile_image(p, uid, details=None):
             return img
         return await fetch([u for u in card_url_candidates(aid) if "_Card" not in u])
 
+    pfp_id = pp.get("id") or pp.get("avatarId")
+
+    async def avatar_image():
+        saved = saved_img("pfp", pfp_id) if pfp_id else None
+        return saved if saved is not None else await fetch(pfp_candidates(p))
+
     info = _book_info(p, uid, details)
     bg, av, *portraits = await asyncio.gather(
-        namecard(), fetch(pfp_candidates(p)), *[portrait(c["id"]) for c in info["chars"][:12]]
+        namecard(), avatar_image(), *[portrait(c["id"]) for c in info["chars"][:12]]
     )
     if bg is None:
         log.warning("namecard not found for %s (id=%s)", uid, nid)
-        asyncio.create_task(_report_missing(p, uid, "النيم كارد"))
+        if nid:
+            await note_missing_image("nc", nid, "", uid)
+            asyncio.create_task(_report_missing(p, uid, "النيم كارد"))
     if av is None:
         log.warning("avatar not found for %s (%s)", uid, pp)
-        asyncio.create_task(_report_missing(p, uid, "الأفاتار"))
+        if pfp_id:
+            names = pfp_candidates(p)
+            icon = names[0].rsplit("/", 1)[1].rsplit(".", 1)[0] if names else ""
+            asyncio.create_task(report_image("pfp", pfp_id, uid, icon))
     img = await asyncio.to_thread(
         profile_book.render_book, info, portraits, av, bg, _book_text, _book_element_icon
     )
@@ -3791,7 +3945,7 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ---- كل الأزرار مقفلة على صاحب الأمر (آخر جزء في الـ callback = آيدي صاحبه) ----
     expected = {"bind": 3, "cancel": 2, "acc": 3, "del": 3, "b": 4, "chg": 2,
-                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "nc": 3, "ncs": 3}
+                "pn": 3, "ed": 4, "eda": 4, "elm": 4, "bgc": 4, "g": 5, "rtc": 2, "dt": 4, "bt": 4, "bw": 5, "bc": 5, "bx": 5, "nc": 3, "ncs": 3, "img": 4, "imgl": 2}
     if kind in expected:
         if len(parts) != expected[kind] or not parts[-1].isdigit():
             await q.answer("هذا الزر قديم. اكتب  حسابي  من جديد.", show_alert=True)
@@ -3943,6 +4097,25 @@ async def on_button(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- إضافة نيم كارد ناقص (للأدمن) ----
+    if kind in ("img", "imgl"):
+        if q.from_user.id not in ADMIN_IDS:
+            await q.answer("للأدمن فقط.", show_alert=True)
+            return
+        await q.answer()
+        if kind == "imgl":
+            await show_missing_images(ctx.bot, q.message.chat_id, q.from_user.id)
+            return
+        ik, key = parts[1], parts[2]
+        if ik not in _IMG_KINDS or not _IMG_KEY_RE.match(key):
+            return
+        ctx.user_data["flow"] = ({"step": "nc_img", "nid": key} if ik == "nc"
+                                 else {"step": "img_up", "kind": ik, "key": key})
+        icon = (_missing_images().get(f"{ik}:{key}") or {}).get("icon") or (key if ik == "art" else "")
+        await ctx.bot.send_message(
+            q.message.chat_id,
+            f"🖼 {_IMG_KINDS[ik]} {key}\nافتح الرابط، نزّل الصورة وأرسلها لي هنا (أو أرسل رابطها)." + CANCEL_HINT,
+            reply_markup=_image_markup(ik, key, icon, q.from_user.id))
+        return
     if kind == "ncs":
         if q.from_user.id not in ADMIN_IDS or not parts[1].isdigit():
             await q.answer("للأدمن فقط.", show_alert=True)
@@ -4471,6 +4644,7 @@ def panel_markup(owner):
             ],
             [InlineKeyboardButton(f"📦 البيانات والبفات  (⚠️ {len(_missing)})", callback_data=f"dt:home:0:{owner}")],
             [InlineKeyboardButton("🧪 تجربة (إضافات جديدة)", callback_data=f"bt:home:0:{owner}")],
+            [InlineKeyboardButton(f"🖼 الصور الناقصة ({len(_missing_images())})", callback_data=f"imgl:{owner}")],
             [InlineKeyboardButton("👥 الجروبات", callback_data="gp:list")],
         ]
     )
