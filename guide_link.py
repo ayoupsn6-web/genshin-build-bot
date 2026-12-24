@@ -22,7 +22,7 @@ GUIDE_KEY = os.getenv("GUIDE_KEY", "").strip()  # نفس EXPORT_KEY في بوت 
 GUIDE_TTL = int(os.getenv("GUIDE_TTL_MIN", "180") or 180) * 60  # كل 3 ساعات افتراضيا
 SETTING_KEY = "guide_snapshot"
 
-_snap = {"ts": 0.0, "by_id": {}, "by_name": {}, "count": 0}
+_snap = {"ts": 0.0, "by_id": {}, "by_name": {}, "all": [], "count": 0}
 
 
 def enabled():
@@ -52,7 +52,7 @@ def _index(payload):
 
 def load_payload(payload, ts=None):
     by_id, by_name = _index(payload)
-    _snap.update(ts=ts or time.time(), by_id=by_id, by_name=by_name, count=len(payload.get("chars") or []))
+    _snap.update(ts=ts or time.time(), by_id=by_id, by_name=by_name, all=[c for c in payload.get("chars") or [] if isinstance(c, dict)], count=len(payload.get("chars") or []))
 
 
 def _http_fetch():
@@ -101,6 +101,33 @@ def find(avatar_id, name_en=""):
         return c
     k = norm_key(name_en)
     return _snap["by_name"].get(k) if k else None
+
+
+_TRAVELER_RE = re.compile(r"travel|aether|lumine|مسافر|رحال|ترافل|ايثر|إيثر|لومين", re.I)
+_TRAVELER_EL = {
+    "Fire": r"pyro|بايرو|نار", "Water": r"hydro|هايدرو|هيدرو|ماء|مائي", "Wind": r"anemo|انيمو|أنيمو|رياح|هواء",
+    "Ice": r"cryo|كرايو|جليد|ثلج", "Rock": r"geo|جيو|صخر|أرض", "Electric": r"electro|[إا]لكترو|كهرب|برق",
+    "Grass": r"dendro|د[ي]?ندرو|نبات|طبيعة",
+}
+
+
+def _traveler_entries():
+    return [c for c in _snap["all"]
+            if str(c.get("id") or "")[:8] in ("10000005", "10000007")
+            or _TRAVELER_RE.search(f"{c.get('en') or ''} {c.get('name') or ''}")]
+
+
+def find_traveler(element):
+    """ستات الترافلر حسب عنصره (كل عنصر له مدخل خاص في ساندروني)"""
+    pat = re.compile(_TRAVELER_EL.get(element, r"(?!)"), re.I)
+    for c in _traveler_entries():
+        if pat.search(" ".join(str(c.get(k) or "") for k in ("en", "name", "element", "id"))):
+            return c
+    return None
+
+
+def traveler_names():
+    return [f"{c.get('id') or '-'} | {c.get('en') or '-'} | {c.get('name') or '-'}" for c in _traveler_entries()]
 
 
 def snapshot_info():

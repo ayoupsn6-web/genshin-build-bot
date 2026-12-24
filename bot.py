@@ -636,6 +636,32 @@ def char_element(aid):
     )
 
 
+_TRAVELER_IDS = ("10000005", "10000007")
+_DEPOT_EL = {2: "Fire", 3: "Water", 4: "Wind", 5: "Ice", 6: "Rock", 7: "Electric", 8: "Grass"}
+
+
+def traveler_element(aid, avatar):
+    """عنصر الترافلر من رقم مهاراته (502 بايرو، 505 كرايو... وللبنت 7xx). غيره يرجع None"""
+    if str(aid) not in _TRAVELER_IDS or not avatar:
+        return None
+    return _DEPOT_EL.get(int(avatar.get("skillDepotId") or 0) % 100)
+
+
+def element_of(aid, avatar=None):
+    return traveler_element(aid, avatar) or char_element(aid)
+
+
+def data_name_of(aid, avatar=None):
+    """الاسم الإنجليزي لمصادر البيانات: الترافلر يختلف حسب العنصر"""
+    el = traveler_element(aid, avatar)
+    return f"Traveler ({_ELEM_EN[el]})" if el else char_name_en(aid)
+
+
+def guide_char(aid, avatar=None):
+    el = traveler_element(aid, avatar)
+    return guide_link.find_traveler(el) if el else guide_link.find(aid, char_name_en(aid))
+
+
 def weapon_name(item):
     wid = str(item.get("itemId"))
     if wid in EXTRA_WEAPONS:
@@ -1952,7 +1978,7 @@ async def _generate_own(uid, aid):
         arts,
         imgs,
         rank,
-        char_element(aid),
+        element_of(aid, avatar),
         (_custom.get(str(aid)) or {}).get("frame"),
         bg,
     )
@@ -3023,7 +3049,7 @@ def _book_info(p, uid, details):
         chars.append({
             "id": aid,
             "name": char_name(aid),
-            "element": char_element(aid),
+            "element": element_of(aid, d),
             "cons": cons,
             "rarity": 4 if quality == "QUALITY_PURPLE" else 5,
         })
@@ -3764,8 +3790,11 @@ async def guide_rating_flow(q, ctx, parts):
         await ctx.bot.send_message(chat_id, "ما لقيت بيانات الشخصية. اكتب حسابي من جديد.")
         return
     name = char_name(aid)
-    char = guide_link.find(aid, char_name_en(aid))
+    char = guide_char(aid, avatar)
     targets = guide_link.parse_targets(char) if char else []
+    if not targets and traveler_element(aid, avatar) and chat_id in ADMIN_IDS:
+        await ctx.bot.send_message(
+            chat_id, "مدخلات الترافلر اللي وصلتني من ساندروني:\n" + ("\n".join(guide_link.traveler_names()[:20]) or "ولا واحد"))
     if not targets:
         await ctx.bot.send_message(
             chat_id,
@@ -3795,7 +3824,7 @@ async def guide_rating_flow(q, ctx, parts):
         # fp مهم: فيه ستات الشخصية الفعلية عشان تنحسب البفات التحويلية (HP→ATK، EM→ATK ...)
         found, missing = await _stage(
             "buffs",
-            asyncio.to_thread(buffs.collect, char_name_en(aid), cons, wname, refine, sets, fp),
+            asyncio.to_thread(buffs.collect, data_name_of(aid, avatar), cons, wname, refine, sets, fp),
             50,
         )
     except RatingStageError:
@@ -3823,7 +3852,7 @@ async def guide_rating_flow(q, ctx, parts):
             new_missing.append(("weapon", wname))
     char_missing = any(m_.startswith("مهارات الشخصية") for m_ in missing)
     if char_missing:
-        cn_ = char_name_en(aid) or name
+        cn_ = data_name_of(aid, avatar) or name
         if missing_note("char", buffs.norm_key(cn_), cn_):
             new_missing.append(("char", cn_))
     for b_ in found:
@@ -3873,7 +3902,7 @@ async def guide_rating_flow(q, ctx, parts):
                       "ER": "Energy Recharge"}.get(b["stat"], b["stat"]))
             val = f"{b['val']:g}"
             manual_notes.append(f"• +{en(val)} {lab} من {en(b['src'])} ({en(b.get('text', ''))})")
-    element = ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
+    element = traveler_element(aid, avatar) or ((_store["chars"] or {}).get(str(aid)) or {}).get("Element")
     if element in (None, "None"):
         element = None
     lvl = (avatar.get("propMap") or {}).get("4001", {}).get("val", "?")
@@ -6007,7 +6036,7 @@ async def _beta_prep():
 
 
 async def eval_core(aid, avatar, cons=None, refine=None):
-    char = guide_link.find(aid, char_name_en(aid))
+    char = guide_char(aid, avatar)
     targets = guide_link.parse_targets(char) if char else []
     if not targets:
         raise BetaErr(f"ما عندي ستات مطلوبة لـ{char_name(aid)} في ساندروني للحين.")
@@ -6028,7 +6057,7 @@ async def eval_core(aid, avatar, cons=None, refine=None):
     c = real_cons if cons is None else cons
     r = real_refine if refine is None else refine
     found, missing = await _stage(
-        "buffs", asyncio.to_thread(buffs.collect, char_name_en(aid), c, wname, r, sets, fp), 50)
+        "buffs", asyncio.to_thread(buffs.collect, data_name_of(aid, avatar), c, wname, r, sets, fp), 50)
     if any(m_.startswith("مهارات الشخصية") for m_ in missing):
         raise BetaErr(f"{char_name(aid)} شخصية جديدة وبياناتها لسه ما تحدثت في المصدر.")
     rows, overall = guide_link.evaluate_stats(fp, targets, found)
